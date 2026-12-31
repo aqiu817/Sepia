@@ -19,11 +19,14 @@ use crate::{Store, snapshot::Snapshots};
 use arc_swap::ArcSwapOption;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
 use std::time::{Duration, Instant};
+use std::{
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::timeout;
 
@@ -63,6 +66,9 @@ const REDIS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How often the configuration snapshot is re-read while the relay is on.
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Check otherwise-idle Pub/Sub connections without cycling healthy sessions.
+const REDIS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
@@ -374,38 +380,120 @@ async fn subscribe_session(
     }
     let _ = sender.send(Vec::new());
 
-    let stream = pubsub.into_on_message();
+    let (ping_sink, stream) = pubsub.split();
     tokio::pin!(stream);
+    let (activity_tx, activity_rx) = mpsc::channel(1);
+    let heartbeat = run_pubsub_heartbeat(ping_sink, activity_rx);
+    tokio::pin!(heartbeat);
     let mut warned_malformed = false;
-    while let Some(message) = stream.next().await {
-        let Ok(payload) = message.get_payload::<String>() else {
-            continue;
-        };
-        let Some((origin, domains)) = decode_frame(&payload) else {
-            if !warned_malformed {
-                eprintln!("redis events: ignoring malformed pub/sub payload");
-                warned_malformed = true;
+    loop {
+        tokio::select! {
+            message = stream.next() => {
+                let Some(message) = message else {
+                    return Err("pub/sub stream closed".to_string());
+                };
+                // Any raw frame proves that the connection is still carrying
+                // traffic, even if it is our own notification or malformed.
+                let _ = activity_tx.try_send(());
+                handle_pubsub_message(message, own_origin, sender, kick, &mut warned_malformed);
             }
-            continue;
-        };
-        // Own notifications were already broadcast locally by `publish`;
-        // forwarding them here would duplicate every event.
-        if origin == own_origin {
-            continue;
-        }
-        // Requests/analytics hints never change the routing snapshot, so skip
-        // the expensive full re-read for them.
-        let touches_snapshot = domains.is_empty()
-            || domains
-                .iter()
-                .any(|domain| !matches!(*domain, "requests" | "analytics"));
-        let _ = sender.send(domains);
-        if touches_snapshot {
-            // Coalesced by the reconciler's one-slot channel.
-            let _ = kick.try_send(());
+            result = &mut heartbeat => {
+                return Err(result.err().unwrap_or_else(|| "pub/sub heartbeat stopped".to_string()));
+            }
         }
     }
-    Err("pub/sub stream closed".to_string())
+}
+
+/// Validates the acknowledgement from Redis PING on a Pub/Sub connection.
+/// The heartbeat ack is delivered to the split sink's request future, not to
+/// the subscription message stream.
+async fn wait_for_pubsub_ping<F, E>(ping: F, marker: &str) -> Result<(), String>
+where
+    F: Future<Output = Result<Vec<String>, E>>,
+{
+    let response = timeout(REDIS_TIMEOUT, ping)
+        .await
+        .map_err(|_| "pub/sub heartbeat timed out".to_string())?
+        .map_err(|_| "pub/sub heartbeat failed".to_string())?;
+    if response.len() != 2 || response[0] != "pong" || response[1] != marker {
+        return Err("pub/sub heartbeat returned an invalid acknowledgement".to_string());
+    }
+    Ok(())
+}
+
+/// Waits for an idle interval, restarting its deadline after any raw Pub/Sub
+/// frame. A half-open connection with no traffic reaches the heartbeat branch.
+async fn wait_for_pubsub_idle(activity: &mut mpsc::Receiver<()>, idle: Duration) -> bool {
+    let mut deadline = Box::pin(tokio::time::sleep(idle));
+    loop {
+        tokio::select! {
+            _ = &mut deadline => return true,
+            hint = activity.recv() => {
+                if hint.is_none() {
+                    return false;
+                }
+                while activity.try_recv().is_ok() {}
+                deadline
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + idle);
+            }
+        }
+    }
+}
+
+/// Sends PING only after an otherwise-idle interval. Redis 0.32's PubSubSink
+/// routes the PONG to the command's response future while the PubSubStream
+/// continues delivering notifications independently.
+async fn run_pubsub_heartbeat(
+    mut sink: redis::aio::PubSubSink,
+    mut activity: mpsc::Receiver<()>,
+) -> Result<(), String> {
+    loop {
+        if !wait_for_pubsub_idle(&mut activity, REDIS_HEARTBEAT_INTERVAL).await {
+            return Ok(());
+        }
+        let marker = uuid::Uuid::new_v4().to_string();
+        let ping = sink.ping_message::<Vec<String>>(&marker);
+        wait_for_pubsub_ping(ping, &marker).await?;
+        // Traffic may have arrived while awaiting the PONG; drain its coalesced
+        // activity hint before waiting for a fresh idle interval.
+        while activity.try_recv().is_ok() {}
+    }
+}
+
+fn handle_pubsub_message(
+    message: redis::Msg,
+    own_origin: &str,
+    sender: &broadcast::Sender<Vec<&'static str>>,
+    kick: &mpsc::Sender<()>,
+    warned_malformed: &mut bool,
+) {
+    let Ok(payload) = message.get_payload::<String>() else {
+        return;
+    };
+    let Some((origin, domains)) = decode_frame(&payload) else {
+        if !*warned_malformed {
+            eprintln!("redis events: ignoring malformed pub/sub payload");
+            *warned_malformed = true;
+        }
+        return;
+    };
+    // Own notifications were already broadcast locally by `publish`;
+    // forwarding them here would duplicate every event.
+    if origin == own_origin {
+        return;
+    }
+    // Requests/analytics hints never change the routing snapshot, so skip
+    // the expensive full re-read for them.
+    let touches_snapshot = domains.is_empty()
+        || domains
+            .iter()
+            .any(|domain| !matches!(*domain, "requests" | "analytics"));
+    let _ = sender.send(domains);
+    if touches_snapshot {
+        // Coalesced by the reconciler's one-slot channel.
+        let _ = kick.try_send(());
+    }
 }
 
 /// Periodic safety net: re-reads the configuration snapshot at least every 30
@@ -476,6 +564,39 @@ mod tests {
         let frame = decode_frame(r#"{"origin":"instance","domains":["future-panel"]}"#)
             .expect("valid frame");
         assert!(frame.1.is_empty());
+    }
+
+    #[tokio::test]
+    async fn pubsub_ping_accepts_only_the_matching_pong() {
+        let response = vec!["pong".to_string(), "probe-id".to_string()];
+        assert!(
+            wait_for_pubsub_ping(
+                async { Ok::<_, std::convert::Infallible>(response) },
+                "probe-id"
+            )
+            .await
+            .is_ok()
+        );
+
+        let response = vec!["pong".to_string(), "another-probe".to_string()];
+        assert_eq!(
+            wait_for_pubsub_ping(
+                async { Ok::<_, std::convert::Infallible>(response) },
+                "probe-id"
+            )
+            .await
+            .unwrap_err(),
+            "pub/sub heartbeat returned an invalid acknowledgement"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pubsub_ping_times_out_without_an_acknowledgement() {
+        let ping = std::future::pending::<Result<Vec<String>, std::convert::Infallible>>();
+        assert_eq!(
+            wait_for_pubsub_ping(ping, "probe-id").await.unwrap_err(),
+            "pub/sub heartbeat timed out"
+        );
     }
 
     #[tokio::test]

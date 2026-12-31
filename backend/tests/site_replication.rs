@@ -806,6 +806,145 @@ async fn linked_pair(label: &str) -> (Gateway, Gateway, Value) {
 }
 
 #[tokio::test]
+async fn a_successful_backfill_notifies_requests_and_analytics_once() {
+    let (primary, replica, _) = linked_pair("backfill-events").await;
+    let mut events = primary.state.events.subscribe();
+    let client = reqwest::Client::new();
+    let url = primary.url("/api/v1/replica/requests");
+    let (link, token) = replica
+        .store
+        .replica_link(&replica.state.keys)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let key_id = replica.store.client_keys().await.unwrap()[0].id;
+    let request_id = replica
+        .store
+        .begin_request(
+            key_id,
+            sepia_gateway::store::ProviderProtocol::OpenAI,
+            "mirror-route",
+        )
+        .await
+        .unwrap();
+    replica
+        .store
+        .record_attempt(sepia_gateway::observability::NewAttempt {
+            request_id: &request_id,
+            provider_id: None,
+            provider_key_id: None,
+            model: "gpt-a",
+            status: "success",
+            error: None,
+            input_tokens: 2,
+            output_tokens: 1,
+            latency_ms: 5,
+        })
+        .await
+        .unwrap();
+    replica
+        .store
+        .finish_request(&request_id, "success", 2, 1, 5)
+        .await
+        .unwrap();
+    let (batch, _) = replica
+        .store
+        .backfill_batch(&link.backfill_through.clone().unwrap_or_default(), 200)
+        .await
+        .unwrap()
+        .expect("the finished request is waiting for backfill");
+    let batch = serde_json::to_value(batch).unwrap();
+
+    // Invalid pairing credentials must not notify consoles.
+    let rejected = client.post(&url).json(&batch).send().await.unwrap();
+    assert_eq!(rejected.status(), reqwest::StatusCode::UNAUTHORIZED);
+    assert!(matches!(
+        events.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+
+    // A storage failure rolls back the transaction and leaves the event stream
+    // untouched; retrying the same batch after recovery should notify once.
+    let db = sqlx::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        primary._directory.path().join("site.db").display()
+    ))
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER reject_replica_backfill BEFORE INSERT ON attempts \
+         BEGIN SELECT RAISE(ABORT, 'injected'); END",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let failed = client
+        .post(&url)
+        .header("authorization", format!("Bearer {token}"))
+        .json(&batch)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(failed.status(), reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(primary.store.requests().await.unwrap().is_empty());
+    assert!(matches!(
+        events.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+    sqlx::query("DROP TRIGGER reject_replica_backfill")
+        .execute(&db)
+        .await
+        .unwrap();
+    db.close().await;
+
+    let accepted = client
+        .post(&url)
+        .header("authorization", format!("Bearer {token}"))
+        .json(&batch)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(accepted.status(), reqwest::StatusCode::OK);
+    let result: Value = accepted.json().await.unwrap();
+    assert_eq!(result["stored"], 1);
+    assert_eq!(result["known"], 0);
+
+    let domains = events
+        .try_recv()
+        .expect("stored backfill must notify consoles");
+    assert_eq!(
+        domains.as_slice(),
+        sepia_gateway::events::REQUESTS_CHANGED,
+        "requests and analytics refresh together"
+    );
+    let stored = primary.store.requests().await.unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].id, request_id);
+    assert!(matches!(
+        events.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+
+    // Replayed batches only report known rows and must not trigger another refresh.
+    let duplicate = client
+        .post(&url)
+        .header("authorization", format!("Bearer {token}"))
+        .json(&batch)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(duplicate.status(), reqwest::StatusCode::OK);
+    let result: Value = duplicate.json().await.unwrap();
+    assert_eq!(result["stored"], 0);
+    assert_eq!(result["known"], 1);
+    assert!(matches!(
+        events.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+}
+
+#[tokio::test]
 async fn a_price_only_update_notifies_the_console_and_replicates_without_force() {
     let (primary, replica, _) = linked_pair("price-only").await;
     let provider_id = primary.store.providers().await.unwrap()[0].id;

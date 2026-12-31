@@ -1915,10 +1915,83 @@ impl PluginRuntime {
             sessions: HashMap::new(),
         })
     }
-    pub fn validate_module(&self, wasm: &[u8]) -> Result<(), String> {
-        Module::new(&self.engine, wasm)
-            .map(|_| ())
-            .map_err(|e| format!("invalid plugin module: {e}"))
+    pub async fn validate_module(&self, manifest: &Manifest, wasm: &[u8]) -> Result<(), String> {
+        let engine = self.engine.clone();
+        let manifest = manifest.clone();
+        let wasm = wasm.to_vec();
+        tokio::task::spawn_blocking(move || Self::preflight_module(&engine, &manifest, &wasm))
+            .await
+            .map_err(|e| format!("plugin validation worker failed: {e}"))?
+    }
+
+    fn preflight_module(engine: &Engine, manifest: &Manifest, wasm: &[u8]) -> Result<(), String> {
+        manifest.validate()?;
+        let module =
+            Module::new(engine, wasm).map_err(|e| format!("invalid plugin module: {e}"))?;
+        let memory_bytes = usize::try_from(manifest.memory_mib)
+            .ok()
+            .and_then(|mib| mib.checked_mul(1024 * 1024))
+            .ok_or("invalid plugin memory limit")?;
+        let fuel = manifest
+            .timeout_ms
+            .checked_mul(FUEL_PER_MS)
+            .ok_or("invalid plugin timeout limit")?;
+        let deadline =
+            InvocationDeadline(Instant::now() + Duration::from_millis(manifest.timeout_ms));
+        let limits = wasmtime::StoreLimitsBuilder::new()
+            .memory_size(memory_bytes)
+            .instances(1)
+            .tables(1)
+            .memories(1)
+            .build();
+        let mut wasm_store = WasmStore::new(engine, limits);
+        wasm_store.limiter(|limits| limits);
+        wasm_store
+            .set_fuel(fuel)
+            .map_err(|e| format!("could not set plugin preflight fuel: {e}"))?;
+        wasm_store.set_epoch_deadline(deadline.epoch_ticks(Instant::now()));
+        wasm_store.epoch_deadline_trap();
+
+        // The preflight must satisfy the runtime's sole import without exposing
+        // any host capability or invoking guest exports.
+        let mut linker: Linker<StoreLimits> = Linker::new(engine);
+        linker
+            .func_wrap(
+                "env",
+                "host_call",
+                |_: Caller<'_, StoreLimits>, _: i32, _: i32| -> i64 { 0 },
+            )
+            .map_err(|e| format!("invalid plugin host import: {e}"))?;
+        deadline.check().map_err(str::to_string)?;
+        let instance = linker
+            .instantiate(&mut wasm_store, &module)
+            .map_err(|e| format!("invalid plugin instance: {e}"))?;
+        deadline.check().map_err(str::to_string)?;
+
+        instance
+            .get_export(&mut wasm_store, "memory")
+            .and_then(Extern::into_memory)
+            .ok_or("plugin must export memory")?;
+        let entry = instance
+            .get_export(&mut wasm_store, &manifest.entry)
+            .ok_or_else(|| format!("plugin export {} missing", manifest.entry))?
+            .into_func()
+            .ok_or_else(|| format!("plugin export {} must be a function", manifest.entry))?;
+        entry
+            .typed::<(i32, i32), i64>(&wasm_store)
+            .map_err(|e| format!("plugin entry signature: {e}"))?;
+        for name in ["alloc", "sepia_grow"] {
+            if let Some(export) = instance.get_export(&mut wasm_store, name) {
+                let function = export
+                    .into_func()
+                    .ok_or_else(|| format!("plugin export {name} must be a function"))?;
+                function
+                    .typed::<i32, i32>(&wasm_store)
+                    .map_err(|e| format!("plugin {name} signature: {e}"))?;
+            }
+        }
+        deadline.check().map_err(str::to_string)?;
+        Ok(())
     }
 
     pub async fn reload(&mut self, store: &Store) -> Result<(), String> {

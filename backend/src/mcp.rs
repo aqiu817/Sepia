@@ -1604,13 +1604,9 @@ fn definitions() -> Vec<McpTool> {
                 if let Some(candidates) = &candidates {
                     check_route_candidates(&state, candidates).await?;
                 }
+                // Store validates supplied weights atomically against the final
+                // candidate list, including stored candidates when omitted.
                 let weights = args.optional_i64s("weights")?;
-                if let (Some(weights), Some(candidates)) =
-                    (weights.as_deref(), candidates.as_deref())
-                    && weights.len() != candidates.len()
-                {
-                    return Err("weights must match candidates".into());
-                }
                 let max_attempts = if args.object()?.contains_key("max_attempts") {
                     let value = args.optional_i64("max_attempts")?;
                     if let Some(value) = value

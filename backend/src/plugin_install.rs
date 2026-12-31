@@ -292,7 +292,12 @@ async fn run(
         _ => None,
     };
     job.set_phase("validating");
-    state.plugins.read().await.validate_module(wasm)?;
+    state
+        .plugins
+        .read()
+        .await
+        .validate_module(&record.manifest, wasm)
+        .await?;
     // The migration runs the NEW module against the installed record before
     // anything is stored: when it fails, the previous version stays active.
     if replace && record.enabled {

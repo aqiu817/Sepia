@@ -1591,6 +1591,165 @@ async fn mcp_write_arguments_are_typed_and_partial_updates_preserve_state() {
 }
 
 #[tokio::test]
+async fn empty_route_weights_are_checked_against_effective_candidates() {
+    let mut gateway = McpGateway::start().await;
+    let writer = gateway
+        .store
+        .create_client_key_with_mcp(key_input("writer"), Some(true), Some(true))
+        .await
+        .unwrap();
+    gateway.handshake(&writer.plaintext).await;
+    let provider = gateway
+        .call(
+            &writer.plaintext,
+            "create_provider",
+            serde_json::json!({
+                "name":"weights", "protocol":"openai",
+                "endpoint":"http://127.0.0.1:9/v1", "models":["m"]
+            }),
+        )
+        .await;
+    let provider_id = tool_payload(&provider)["id"].as_i64().unwrap();
+    let route = gateway
+        .call(
+            &writer.plaintext,
+            "create_route",
+            serde_json::json!({
+                "slug":"http-weights", "name":"HTTP original", "description":"seed",
+                "candidates":[[provider_id,"m"]], "strategy":"weighted", "weights":[7]
+            }),
+        )
+        .await;
+    assert_eq!(route["result"]["isError"], false, "{route:?}");
+    let route_id = tool_payload(&route)["id"].as_i64().unwrap();
+
+    gateway
+        .store
+        .create_user(
+            "route-admin",
+            "route-admin-pass",
+            sepia_gateway::store::UserRole::Admin,
+        )
+        .await
+        .unwrap();
+    let cookie = format!(
+        "sepia_session={}",
+        gateway.store.login_token("route-admin").await.unwrap()
+    );
+    let route_url = format!("http://{}/api/v1/routes/{route_id}", gateway.address);
+
+    // HTTP management rejects an explicit empty weight list for a non-empty
+    // replacement candidate list before changing any route fields.
+    let rejected = gateway
+        .client
+        .put(&route_url)
+        .header("cookie", &cookie)
+        .json(&serde_json::json!({
+            "slug":"http-weights", "name":"HTTP must not commit", "description":"changed",
+            "patterns":["http-weights"], "candidates":[[provider_id,"m"]],
+            "strategy":"weighted", "weights":[], "is_default":false,
+            "list_members":false, "enabled":true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), reqwest::StatusCode::BAD_REQUEST);
+    let unchanged = gateway.store.route_by_id(route_id).await.unwrap().unwrap();
+    assert_eq!(unchanged.name, "HTTP original");
+    assert_eq!(unchanged.description, "seed");
+    assert_eq!(unchanged.weights, vec![7]);
+
+    // Omitting weights preserves the stored weight on the HTTP route endpoint.
+    let updated = gateway
+        .client
+        .put(&route_url)
+        .header("cookie", &cookie)
+        .json(&serde_json::json!({
+            "slug":"http-weights", "name":"HTTP renamed", "description":"seed",
+            "patterns":["http-weights"], "candidates":[[provider_id,"m"]],
+            "strategy":"weighted", "is_default":false,
+            "list_members":false, "enabled":true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(updated.status(), reqwest::StatusCode::OK);
+    let updated = gateway.store.route_by_id(route_id).await.unwrap().unwrap();
+    assert_eq!(updated.name, "HTTP renamed");
+    assert_eq!(updated.weights, vec![7]);
+
+    // An explicitly empty candidate and weight list is a valid empty route.
+    let cleared = gateway
+        .client
+        .put(&route_url)
+        .header("cookie", &cookie)
+        .json(&serde_json::json!({
+            "slug":"http-weights", "name":"HTTP empty", "description":"",
+            "patterns":[], "candidates":[], "strategy":"weighted", "weights":[],
+            "is_default":false, "list_members":false, "enabled":true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cleared.status(), reqwest::StatusCode::OK);
+    let emptied = gateway.store.route_by_id(route_id).await.unwrap().unwrap();
+    assert!(emptied.candidates.is_empty());
+    assert!(emptied.weights.is_empty());
+
+    // Exercise the MCP parser and partial-update path separately: omission of
+    // candidates means the stored candidates are the effective list, so [] is
+    // rejected atomically instead of being treated as an omitted field.
+    let route = gateway
+        .call(
+            &writer.plaintext,
+            "create_route",
+            serde_json::json!({
+                "slug":"mcp-weights", "name":"MCP original", "description":"seed",
+                "candidates":[[provider_id,"m"]], "strategy":"weighted", "weights":[11]
+            }),
+        )
+        .await;
+    assert_eq!(route["result"]["isError"], false, "{route:?}");
+    let mcp_route_id = tool_payload(&route)["id"].as_i64().unwrap();
+    let rejected = gateway
+        .call(
+            &writer.plaintext,
+            "update_route",
+            serde_json::json!({"id":mcp_route_id,"name":"MCP must not commit","weights":[]}),
+        )
+        .await;
+    assert_eq!(rejected["result"]["isError"], true, "{rejected:?}");
+    let unchanged = gateway
+        .store
+        .route_by_id(mcp_route_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(unchanged.name, "MCP original");
+    assert_eq!(unchanged.weights, vec![11]);
+
+    let updated = gateway
+        .call(
+            &writer.plaintext,
+            "update_route",
+            serde_json::json!({"id":mcp_route_id,"name":"MCP renamed"}),
+        )
+        .await;
+    assert_eq!(updated["result"]["isError"], false, "{updated:?}");
+    assert_eq!(tool_payload(&updated)["weights"], serde_json::json!([11]));
+    let cleared = gateway
+        .call(
+            &writer.plaintext,
+            "update_route",
+            serde_json::json!({"id":mcp_route_id,"candidates":[],"weights":[]}),
+        )
+        .await;
+    assert_eq!(cleared["result"]["isError"], false, "{cleared:?}");
+    assert_eq!(tool_payload(&cleared)["candidates"], serde_json::json!([]));
+    assert_eq!(tool_payload(&cleared)["weights"], serde_json::json!([]));
+}
+
+#[tokio::test]
 async fn mcp_sync_model_metadata_publishes_the_console_refresh_domains() {
     let catalog = serde_json::json!({
         "openai": {"models": {

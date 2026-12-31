@@ -3,15 +3,14 @@ use std::collections::HashSet;
 
 use crate::{ProviderProtocol, Store};
 
-/// Store-level guard for route candidate weights: a supplied non-empty list
-/// must cover every candidate. Management handlers also reject an explicit
-/// empty list; direct store callers treat it as omitted (preserving rows).
+/// Store-level guard for route candidate weights: every supplied list, including
+/// an explicit empty one, must cover every candidate. `None` preserves stored
+/// weights by candidate identity where the caller's update path supports it.
 pub(crate) fn validate_route_weights(
     candidates: usize,
     weights: Option<&[i64]>,
 ) -> Result<(), String> {
     if let Some(weights) = weights
-        && !weights.is_empty()
         && weights.len() != candidates
     {
         return Err("weights must match candidates".into());
@@ -563,7 +562,6 @@ impl Store {
             );
         }
         validate_route_weights(candidates.len(), weights)?;
-        let weights = weights.filter(|weights| !weights.is_empty());
         let mut tx = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
@@ -649,24 +647,22 @@ impl Store {
             None => stored_rewrite,
         };
         let candidates = patch.candidates.unwrap_or(&stored_pairs);
-        let effective_weights: Vec<i64> =
-            if let Some(weights) = patch.weights.filter(|v| !v.is_empty()) {
-                weights.to_vec()
-            } else {
-                candidates
-                    .iter()
-                    .map(|(provider, model)| {
-                        stored_candidates
-                            .iter()
-                            .find(|(saved_provider, saved_model, _)| {
-                                saved_provider == provider && saved_model == model
-                            })
-                            .map(|(_, _, weight)| *weight)
-                            .unwrap_or(1)
-                    })
-                    .collect()
-            };
-        let weights = (!effective_weights.is_empty()).then_some(effective_weights.as_slice());
+        let effective_weights = match patch.weights {
+            Some(weights) => weights.to_vec(),
+            None => candidates
+                .iter()
+                .map(|(provider, model)| {
+                    stored_candidates
+                        .iter()
+                        .find(|(saved_provider, saved_model, _)| {
+                            saved_provider == provider && saved_model == model
+                        })
+                        .map(|(_, _, weight)| *weight)
+                        .unwrap_or(1)
+                })
+                .collect(),
+        };
+        validate_route_weights(candidates.len(), Some(&effective_weights))?;
         let patterns = patch.patterns.unwrap_or(&patterns);
         let strategy = patch.strategy.unwrap_or(row.get("strategy"));
         if crate::strategy::Strategy::parse(strategy).is_none() {
@@ -676,7 +672,6 @@ impl Store {
         if max_attempts.is_some_and(|attempts| !(0..=64).contains(&attempts)) {
             return Err("route max_attempts must be between 0 and 64".into());
         }
-        validate_route_weights(candidates.len(), weights)?;
         if patch.candidates.is_some() {
             for (provider_id, model) in candidates {
                 let available: Option<i64> = sqlx::query_scalar(
@@ -715,8 +710,8 @@ impl Store {
             .await
             .map_err(|e| e.to_string())?;
         for (position, (provider, model)) in candidates.iter().enumerate() {
-            let weight = weights
-                .and_then(|values| values.get(position))
+            let weight = effective_weights
+                .get(position)
                 .copied()
                 .unwrap_or(1)
                 .clamp(1, 100);

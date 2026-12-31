@@ -43,6 +43,10 @@ fn manifest_json() -> Value {
 }
 
 fn package_bytes(manifest: &Value, ui: Option<&str>) -> Vec<u8> {
+    package_bytes_with_wasm(manifest, WASM, ui)
+}
+
+fn package_bytes_with_wasm(manifest: &Value, wasm: &[u8], ui: Option<&str>) -> Vec<u8> {
     let cursor = std::io::Cursor::new(Vec::new());
     let mut zip = zip::ZipWriter::new(cursor);
     let options: zip::write::FileOptions<'_, ()> =
@@ -50,7 +54,7 @@ fn package_bytes(manifest: &Value, ui: Option<&str>) -> Vec<u8> {
     zip.start_file("manifest.json", options).unwrap();
     zip.write_all(manifest.to_string().as_bytes()).unwrap();
     zip.start_file("plugin.wasm", options).unwrap();
-    zip.write_all(WASM).unwrap();
+    zip.write_all(wasm).unwrap();
     if let Some(ui) = ui {
         zip.start_file("ui/index.html", options).unwrap();
         zip.write_all(ui.as_bytes()).unwrap();
@@ -348,6 +352,146 @@ async fn invalid_wasm_install_is_rejected_without_poisoning_reload() {
         result.is_ok(),
         "valid module was lost during reload: {result:?}"
     );
+}
+
+#[tokio::test]
+async fn plugin_install_preflights_wasm_instance_and_abi_before_storing() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("plugin-abi-preflight.db"))
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    let address = serve(app(state.clone())).await;
+    let base = format!("http://{address}");
+    let (client, cookie) = admin(address, &state).await;
+
+    let valid = package_bytes(&manifest_json(), Some("ok"));
+    install_stored(&client, &base, &cookie, valid).await;
+    let installed = store.plugin("echo").await.unwrap().unwrap();
+    store
+        .set_plugin_enabled("echo", true, "enabled")
+        .await
+        .unwrap();
+
+    let invalid_modules = [
+        (
+            "missing-memory",
+            r#"(module (func (export "handle") (param i32 i32) (result i64) i64.const 0))"#,
+            100,
+        ),
+        (
+            "missing-entry",
+            r#"(module (memory (export "memory") 1))"#,
+            100,
+        ),
+        (
+            "entry-is-not-function",
+            r#"(module (memory (export "memory") 1) (global (export "handle") i32 (i32.const 0)))"#,
+            100,
+        ),
+        (
+            "wrong-entry-signature",
+            r#"(module (memory (export "memory") 1) (func (export "handle") (param i32) (result i32) local.get 0))"#,
+            100,
+        ),
+        (
+            "wrong-alloc-signature",
+            r#"(module (memory (export "memory") 1) (func (export "handle") (param i32 i32) (result i64) i64.const 0) (func (export "alloc") (param i64) (result i32) i32.const 0))"#,
+            100,
+        ),
+        (
+            "wrong-grow-signature",
+            r#"(module (memory (export "memory") 1) (func (export "handle") (param i32 i32) (result i64) i64.const 0) (func (export "sepia_grow") (param i64) (result i32) i32.const 0))"#,
+            100,
+        ),
+        (
+            "wrong-host-import",
+            r#"(module (import "env" "host_call" (func $call (param i32) (result i32))) (memory (export "memory") 1) (func (export "handle") (param i32 i32) (result i64) i64.const 0))"#,
+            100,
+        ),
+        (
+            "start-trap",
+            r#"(module (memory (export "memory") 1) (func $start unreachable) (start $start) (func (export "handle") (param i32 i32) (result i64) i64.const 0))"#,
+            100,
+        ),
+        (
+            "start-exhausts-fuel",
+            r#"(module (memory (export "memory") 1) (func $start (loop $again (br $again))) (start $start) (func (export "handle") (param i32 i32) (result i64) i64.const 0))"#,
+            1,
+        ),
+        (
+            "too-large-memory",
+            r#"(module (memory (export "memory") 17) (func (export "handle") (param i32 i32) (result i64) i64.const 0))"#,
+            100,
+        ),
+    ];
+    for (id, wat, timeout_ms) in invalid_modules {
+        let wasm = wat::parse_str(wat).unwrap();
+        let mut manifest = manifest_json();
+        manifest["id"] = json!(id);
+        manifest["name"] = json!(id);
+        manifest["timeout_ms"] = json!(timeout_ms);
+        manifest["memory_mib"] = json!(1);
+        let rejected = install(
+            &client,
+            &base,
+            &cookie,
+            package_bytes_with_wasm(&manifest, &wasm, Some("ok")),
+        )
+        .await;
+        assert_eq!(rejected.status, 202, "{id}: {rejected:?}");
+        assert_eq!(rejected.job["phase"], "failed", "{id}: {rejected:?}");
+        assert!(
+            rejected.job["error"]
+                .as_str()
+                .is_some_and(|error| !error.is_empty()),
+            "{id}: {rejected:?}"
+        );
+        assert!(store.plugin(id).await.unwrap().is_none(), "{id} was stored");
+    }
+
+    // Valid exports with trapping bodies must still install: preflight checks
+    // their ABI but never calls the entry, alloc or growth functions.
+    let mut guest_functions_trap = manifest_json();
+    guest_functions_trap["id"] = json!("guest-functions-trap");
+    guest_functions_trap["name"] = json!("guest-functions-trap");
+    let wasm = wat::parse_str(
+        r#"(module
+            (memory (export "memory") 1)
+            (func (export "handle") (param i32 i32) (result i64) unreachable)
+            (func (export "alloc") (param i32) (result i32) unreachable)
+            (func (export "sepia_grow") (param i32) (result i32) unreachable))"#,
+    )
+    .unwrap();
+    install_stored(
+        &client,
+        &base,
+        &cookie,
+        package_bytes_with_wasm(&guest_functions_trap, &wasm, Some("ok")),
+    )
+    .await;
+
+    // An invalid replacement is refused during validation, before running the
+    // old plugin's migration or replacing its stored bytes.
+    let mut replacement = manifest_json();
+    replacement["version"] = json!("2.0.0");
+    let invalid_replacement = wat::parse_str(
+        r#"(module (func (export "handle") (param i32 i32) (result i64) i64.const 0))"#,
+    )
+    .unwrap();
+    let failed = install(
+        &client,
+        &base,
+        &cookie,
+        package_bytes_with_wasm(&replacement, &invalid_replacement, Some("ok")),
+    )
+    .await;
+    assert_eq!(failed.status, 202, "{failed:?}");
+    assert_eq!(failed.job["phase"], "failed", "{failed:?}");
+    let retained = store.plugin("echo").await.unwrap().unwrap();
+    assert_eq!(retained.version, installed.version);
+    assert_eq!(retained.sha256, installed.sha256);
+    assert!(retained.enabled);
 }
 
 #[tokio::test]

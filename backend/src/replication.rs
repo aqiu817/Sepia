@@ -39,6 +39,11 @@ pub const SYNC_INTERVAL: Duration = Duration::from_secs(15);
 const FULL_SYNC_AFTER: chrono::Duration = chrono::Duration::minutes(10);
 const MANIFEST_TIMEOUT: Duration = Duration::from_secs(20);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(300);
+/// Manifest metadata is small and should never approach a typical sync payload.
+const MAX_MANIFEST_BYTES: usize = 64 * 1024;
+/// Leaves ample room for JSON/base64 overhead around 16 MiB plugin WASM files.
+const MAX_SNAPSHOT_BYTES: usize = 128 * 1024 * 1024;
+const MAX_BACKFILL_ACK_BYTES: usize = 64 * 1024;
 const MAX_URL_LENGTH: usize = 2048;
 const MAX_PAIRING_NAME: usize = 64;
 
@@ -1642,6 +1647,33 @@ fn authorized(url: &str, token: &str) -> reqwest::RequestBuilder {
         .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
 }
 
+/// Reads a primary response incrementally and refuses bodies above the
+/// endpoint-specific decoded-byte limit.
+async fn read_bounded_response_body(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, SyncFailure> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err(SyncFailure::InvalidResponse);
+    }
+
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| SyncFailure::from_transport(&error))?
+    {
+        if chunk.len() > limit.saturating_sub(body.len()) {
+            return Err(SyncFailure::InvalidResponse);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 #[derive(Deserialize)]
 struct Manifest {
     site_role: String,
@@ -1663,13 +1695,8 @@ async fn fetch_manifest(primary_url: &str, token: &str) -> Result<Manifest, Sync
     if status != 200 {
         return Err(SyncFailure::from_status(status));
     }
-    serde_json::from_str::<Manifest>(
-        &response
-            .text()
-            .await
-            .map_err(|error| SyncFailure::from_transport(&error))?,
-    )
-    .map_err(|_| SyncFailure::InvalidResponse)
+    let body = read_bounded_response_body(response, MAX_MANIFEST_BYTES).await?;
+    serde_json::from_slice::<Manifest>(&body).map_err(|_| SyncFailure::InvalidResponse)
 }
 
 async fn fetch_snapshot(primary_url: &str, token: &str) -> Result<ConfigSnapshot, SyncFailure> {
@@ -1682,13 +1709,8 @@ async fn fetch_snapshot(primary_url: &str, token: &str) -> Result<ConfigSnapshot
     if status != 200 {
         return Err(SyncFailure::from_status(status));
     }
-    serde_json::from_str::<ConfigSnapshot>(
-        &response
-            .text()
-            .await
-            .map_err(|error| SyncFailure::from_transport(&error))?,
-    )
-    .map_err(|_| SyncFailure::InvalidResponse)
+    let body = read_bounded_response_body(response, MAX_SNAPSHOT_BYTES).await?;
+    serde_json::from_slice::<ConfigSnapshot>(&body).map_err(|_| SyncFailure::InvalidResponse)
 }
 
 /// Reloads what the runtime derived from the configuration the sync replaced.
@@ -2118,6 +2140,9 @@ pub async fn replica_requests_handler(
     };
     match state.store.accept_backfill(&batch, &origin_site).await {
         Ok((stored, known)) => {
+            if stored > 0 {
+                state.events.publish(crate::events::REQUESTS_CHANGED);
+            }
             axum::Json(json!({"stored": stored, "known": known})).into_response()
         }
         Err(error) => {
@@ -2145,10 +2170,9 @@ async fn send_backfill(
     if status != 200 {
         return Err(SyncFailure::from_status(status));
     }
-    response
-        .json::<Value>()
-        .await
-        .map_err(|error| SyncFailure::from_transport(&error))?
+    let body = read_bounded_response_body(response, MAX_BACKFILL_ACK_BYTES).await?;
+    serde_json::from_slice::<Value>(&body)
+        .map_err(|_| SyncFailure::InvalidResponse)?
         .get("stored")
         .and_then(Value::as_u64)
         .ok_or(SyncFailure::InvalidResponse)
@@ -2540,5 +2564,113 @@ mod tests {
                 spec.name
             );
         }
+    }
+
+    async fn test_response_server(
+        body: impl Fn() -> axum::body::Body + Clone + Send + Sync + 'static,
+        headers: axum::http::HeaderMap,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use axum::{Router, routing::any};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new().fallback(any(move || {
+            let body = body.clone();
+            let headers = headers.clone();
+            async move {
+                let mut response = axum::response::Response::new(body());
+                *response.headers_mut() = headers;
+                response
+            }
+        }));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{address}"), server)
+    }
+
+    #[tokio::test]
+    async fn fetch_manifest_accepts_a_bounded_json_response() {
+        use axum::body::Body;
+
+        let body =
+            r#"{"site_role":"primary","version":7,"pairing_id":3,"site_name":"test","counts":{}}"#
+                .to_string();
+        let (base, server) = test_response_server(
+            move || Body::from(body.clone()),
+            axum::http::HeaderMap::new(),
+        )
+        .await;
+
+        let manifest =
+            tokio::time::timeout(Duration::from_secs(3), fetch_manifest(&base, "test-token"))
+                .await
+                .expect("manifest response reader timed out")
+                .unwrap_or_else(|error| panic!("manifest sync failed: {error:?}"));
+        assert_eq!(manifest.version, 7);
+        assert_eq!(manifest.pairing_id, 3);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn bounded_replica_body_rejects_oversized_content_length_before_reading() {
+        use axum::body::Body;
+
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::CONTENT_LENGTH,
+            axum::http::HeaderValue::from_static("9"),
+        );
+        let (base, server) = test_response_server(
+            || {
+                Body::from_stream(futures_util::stream::pending::<
+                    Result<Vec<u8>, std::io::Error>,
+                >())
+            },
+            headers,
+        )
+        .await;
+        let client = crate::relay::protected_http_client(10).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(3), async {
+            let response = client.get(&base).send().await.unwrap();
+            assert_eq!(response.content_length(), Some(9));
+            read_bounded_response_body(response, 8).await
+        })
+        .await
+        .expect("oversized Content-Length should fail without waiting for the body");
+
+        assert_eq!(result, Err(SyncFailure::InvalidResponse));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn bounded_replica_body_stops_on_chunked_overflow_without_waiting_for_eof() {
+        use axum::body::Body;
+
+        let (base, server) = test_response_server(
+            || {
+                let chunks = futures_util::stream::iter(vec![
+                    Ok::<Vec<u8>, std::io::Error>(vec![b'a'; 5]),
+                    Ok::<Vec<u8>, std::io::Error>(vec![b'b'; 4]),
+                ]);
+                Body::from_stream(futures_util::StreamExt::chain(
+                    chunks,
+                    futures_util::stream::pending::<Result<Vec<u8>, std::io::Error>>(),
+                ))
+            },
+            axum::http::HeaderMap::new(),
+        )
+        .await;
+        let client = crate::relay::protected_http_client(10).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(3), async {
+            let response = client.get(&base).send().await.unwrap();
+            assert_eq!(response.content_length(), None);
+            read_bounded_response_body(response, 8).await
+        })
+        .await
+        .expect("chunked response should stop as soon as its byte limit is exceeded");
+
+        assert_eq!(result, Err(SyncFailure::InvalidResponse));
+        server.abort();
     }
 }
