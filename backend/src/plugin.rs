@@ -1916,7 +1916,14 @@ impl PluginRuntime {
         })
     }
     pub async fn validate_module(&self, manifest: &Manifest, wasm: &[u8]) -> Result<(), String> {
-        let engine = self.engine.clone();
+        Self::validate_module_with_engine(self.engine.clone(), manifest, wasm).await
+    }
+
+    async fn validate_module_with_engine(
+        engine: Engine,
+        manifest: &Manifest,
+        wasm: &[u8],
+    ) -> Result<(), String> {
         let manifest = manifest.clone();
         let wasm = wasm.to_vec();
         tokio::task::spawn_blocking(move || Self::preflight_module(&engine, &manifest, &wasm))
@@ -1992,46 +1999,89 @@ impl PluginRuntime {
         Ok(())
     }
 
-    pub async fn reload(&mut self, store: &Store) -> Result<(), String> {
-        let mut modules = HashMap::new();
-        let mut sessions = HashMap::new();
-        for record in store.plugin_records().await? {
-            if record.status == "uninstalling" {
-                continue;
-            }
-            match Module::new(&self.engine, &record.wasm) {
-                Ok(module) => {
-                    if record.enabled && record.manifest.has_permission("session") {
-                        let hub = self
-                            .sessions
-                            .get(&record.id)
-                            .filter(|hub| hub.sha256 == record.sha256)
-                            .cloned()
-                            .unwrap_or_else(|| {
-                                Arc::new(crate::plugin_session::Hub::new(record.sha256))
-                            });
-                        sessions.insert(record.id.clone(), hub);
-                    }
-                    modules.insert(record.id, module);
-                }
-                Err(error) => {
-                    eprintln!("plugin {} quarantined: {error}", record.id);
-                    store.set_plugin_enabled(&record.id, false, "error").await?;
-                }
-            }
-        }
-        for (id, old) in std::mem::replace(&mut self.sessions, sessions) {
-            if !self
-                .sessions
-                .get(&id)
-                .is_some_and(|hub| Arc::ptr_eq(&old, hub))
-            {
-                old.close().await;
-            }
-        }
-        self.modules = modules;
-        Ok(())
+    pub(crate) async fn prepare_reload(
+        engine: Engine,
+        old_sessions: HashMap<String, Arc<crate::plugin_session::Hub>>,
+        records: Vec<PluginRecord>,
+    ) -> Result<PreparedReload, String> {
+        Self::prepare_reload_with(engine, old_sessions, records, || {}).await
     }
+
+    async fn prepare_reload_with(
+        engine: Engine,
+        old_sessions: HashMap<String, Arc<crate::plugin_session::Hub>>,
+        records: Vec<PluginRecord>,
+        before_compile: impl FnOnce() + Send + 'static,
+    ) -> Result<PreparedReload, String> {
+        let (modules, sessions, quarantined) = tokio::task::spawn_blocking(move || {
+            before_compile();
+            let mut modules = HashMap::new();
+            let mut sessions = HashMap::new();
+            let mut quarantined = Vec::new();
+            for record in records {
+                if record.status == "uninstalling" {
+                    continue;
+                }
+                match Module::new(&engine, &record.wasm) {
+                    Ok(module) => {
+                        if record.enabled && record.manifest.has_permission("session") {
+                            let hub = old_sessions
+                                .get(&record.id)
+                                .filter(|hub| hub.sha256 == record.sha256)
+                                .cloned()
+                                .unwrap_or_else(|| {
+                                    Arc::new(crate::plugin_session::Hub::new(record.sha256))
+                                });
+                            sessions.insert(record.id.clone(), hub);
+                        }
+                        modules.insert(record.id, module);
+                    }
+                    Err(error) => quarantined.push((record.id, error.to_string())),
+                }
+            }
+            (modules, sessions, quarantined)
+        })
+        .await
+        .map_err(|error| format!("plugin reload worker failed: {error}"))?;
+        Ok(PreparedReload {
+            modules,
+            sessions,
+            quarantined,
+        })
+    }
+
+    pub(crate) fn publish_reload(
+        &mut self,
+        modules: HashMap<String, Module>,
+        sessions: HashMap<String, Arc<crate::plugin_session::Hub>>,
+    ) -> Vec<Arc<crate::plugin_session::Hub>> {
+        let old_sessions = std::mem::replace(&mut self.sessions, sessions);
+        self.modules = modules;
+        old_sessions
+            .into_iter()
+            .filter_map(|(id, old)| {
+                (!self
+                    .sessions
+                    .get(&id)
+                    .is_some_and(|new| Arc::ptr_eq(&old, new)))
+                .then_some(old)
+            })
+            .collect()
+    }
+    pub(crate) fn invocation_snapshot(&self, plugin_id: &str) -> Option<Self> {
+        let module = self.modules.get(plugin_id)?.clone();
+        let sessions = self
+            .sessions
+            .get(plugin_id)
+            .map(|session| [(plugin_id.to_owned(), session.clone())].into());
+        Some(Self {
+            engine: self.engine.clone(),
+            logs: self.logs.clone(),
+            modules: [(plugin_id.to_owned(), module)].into(),
+            sessions: sessions.unwrap_or_default(),
+        })
+    }
+
     pub fn spawn_epoch_ticker(&self) -> tokio::task::JoinHandle<()> {
         let engine = self.engine.clone();
         tokio::spawn(async move {
@@ -2697,10 +2747,106 @@ async fn read_host_response(
     Ok(bytes)
 }
 
-/// Shared, swappable runtime handle stored in AppState.
-pub type SharedRuntime = Arc<tokio::sync::RwLock<PluginRuntime>>;
+pub struct PreparedReload {
+    modules: HashMap<String, Module>,
+    sessions: HashMap<String, Arc<crate::plugin_session::Hub>>,
+    quarantined: Vec<(String, String)>,
+}
+
+/// Shared runtime and control-plane gate. Readers only lock the runtime while
+/// invoking hooks; reload and durable plugin mutations serialize on the gate.
+#[derive(Clone)]
+pub struct SharedRuntime {
+    runtime: Arc<tokio::sync::RwLock<PluginRuntime>>,
+    changes: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl std::ops::Deref for SharedRuntime {
+    type Target = tokio::sync::RwLock<PluginRuntime>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.runtime
+    }
+}
+
+impl SharedRuntime {
+    pub async fn validate_module(&self, manifest: &Manifest, wasm: &[u8]) -> Result<(), String> {
+        let engine = self.runtime.read().await.engine.clone();
+        PluginRuntime::validate_module_with_engine(engine, manifest, wasm).await
+    }
+
+    pub async fn reload_from_store(&self, store: &Store) -> Result<(), String> {
+        let changes = self.change_guard().await;
+        let retired = self.reload_under_guard(store, &changes).await?;
+        drop(changes);
+        close_retired_sessions(retired).await;
+        Ok(())
+    }
+
+    /// Reloads while the caller holds the control-plane gate from before its
+    /// durable mutation. Preparation stays outside the runtime lock; closing
+    /// retired sessions is left to the caller after releasing the gate.
+    pub(crate) async fn reload_under_guard(
+        &self,
+        store: &Store,
+        changes: &tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<Vec<Arc<crate::plugin_session::Hub>>, String> {
+        self.reload_under_guard_with(store, changes, PluginRuntime::prepare_reload)
+            .await
+    }
+
+    async fn reload_under_guard_with<F, Fut>(
+        &self,
+        store: &Store,
+        _changes: &tokio::sync::OwnedMutexGuard<()>,
+        prepare: F,
+    ) -> Result<Vec<Arc<crate::plugin_session::Hub>>, String>
+    where
+        F: FnOnce(
+            Engine,
+            HashMap<String, Arc<crate::plugin_session::Hub>>,
+            Vec<PluginRecord>,
+        ) -> Fut,
+        Fut: std::future::Future<Output = Result<PreparedReload, String>>,
+    {
+        let (engine, old_sessions) = {
+            let runtime = self.runtime.read().await;
+            (runtime.engine.clone(), runtime.sessions.clone())
+        };
+        let records = store.plugin_records().await?;
+        let mut prepared = prepare(engine.clone(), old_sessions.clone(), records).await?;
+        if !prepared.quarantined.is_empty() {
+            for (id, error) in std::mem::take(&mut prepared.quarantined) {
+                eprintln!("plugin {id} quarantined: {error}");
+                store.set_plugin_enabled(&id, false, "error").await?;
+            }
+            let records = store.plugin_records().await?;
+            prepared = PluginRuntime::prepare_reload(engine, old_sessions, records).await?;
+        }
+        let mut runtime = self.runtime.write().await;
+        Ok(runtime.publish_reload(prepared.modules, prepared.sessions))
+    }
+
+    pub(crate) async fn close_retired_sessions(sessions: Vec<Arc<crate::plugin_session::Hub>>) {
+        close_retired_sessions(sessions).await;
+    }
+
+    pub async fn change_guard(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.changes.clone().lock_owned().await
+    }
+}
+
 pub fn shared(runtime: PluginRuntime) -> SharedRuntime {
-    Arc::new(tokio::sync::RwLock::new(runtime))
+    SharedRuntime {
+        runtime: Arc::new(tokio::sync::RwLock::new(runtime)),
+        changes: Arc::new(tokio::sync::Mutex::new(())),
+    }
+}
+
+async fn close_retired_sessions(sessions: Vec<Arc<crate::plugin_session::Hub>>) {
+    for session in sessions {
+        session.close().await;
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -3558,6 +3704,160 @@ fn protocol_label(protocol: crate::protocol::Protocol) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reload_compiles_without_blocking_runtime_readers() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&directory.path().join("reload-readers.db"))
+            .await
+            .unwrap();
+        let shared = shared(PluginRuntime::new().unwrap());
+        let engine = shared.read().await.engine.clone();
+        let mut record = ui_record("index.html", &[]);
+        record.wasm = wat::parse_str(
+            r#"(module
+                (memory (export "memory") 1)
+                (func (export "handle") (param i32 i32) (result i64) i64.const 0))"#,
+        )
+        .unwrap();
+        record.sha256 = "reload-test-hash".into();
+        store.insert_plugin(&record, false).await.unwrap();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let changes = shared.change_guard().await;
+        let reload = tokio::spawn({
+            let shared = shared.clone();
+            let store = store.clone();
+            async move {
+                let retired = shared
+                    .reload_under_guard_with(
+                        &store,
+                        &changes,
+                        move |engine, sessions, records| async move {
+                            PluginRuntime::prepare_reload_with(
+                                engine,
+                                sessions,
+                                records,
+                                move || {
+                                    entered_tx.send(()).unwrap();
+                                    release_rx.blocking_recv().unwrap();
+                                },
+                            )
+                            .await
+                        },
+                    )
+                    .await
+                    .unwrap();
+                drop(changes);
+                (retired, shared)
+            }
+        });
+        entered_rx.await.unwrap();
+        let module_id = record.id.clone();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            let runtime = shared.read().await;
+            assert!(Engine::same(&runtime.engine, &engine));
+            assert!(!runtime.modules.contains_key(&module_id));
+        })
+        .await
+        .expect("a blocked compile must not hold the runtime write lock");
+        let _ = release_tx.send(());
+        let (retired, shared) = reload.await.unwrap();
+        assert!(shared.read().await.modules.contains_key("ui-demo"));
+        close_retired_sessions(retired).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lifecycle_changes_publish_in_gate_order() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&directory.path().join("reload-order.db"))
+            .await
+            .unwrap();
+        let shared = shared(PluginRuntime::new().unwrap());
+        let mut record = ui_record("index.html", &[]);
+        record.manifest.permissions = vec!["session".into()];
+        record.wasm = wat::parse_str(
+            r#"(module
+                (memory (export "memory") 1)
+                (func (export "handle") (param i32 i32) (result i64) i64.const 0))"#,
+        )
+        .unwrap();
+        record.sha256 = "reload-order-hash".into();
+        store.insert_plugin(&record, false).await.unwrap();
+        shared.reload_from_store(&store).await.unwrap();
+        assert!(shared.read().await.sessions.contains_key(&record.id));
+
+        let first_changes = shared.change_guard().await;
+        store
+            .set_plugin_enabled(&record.id, false, "disabled")
+            .await
+            .unwrap();
+        let (compile_tx, compile_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let first = tokio::spawn({
+            let shared = shared.clone();
+            let store = store.clone();
+            async move {
+                let retired = shared
+                    .reload_under_guard_with(
+                        &store,
+                        &first_changes,
+                        move |engine, sessions, records| async move {
+                            PluginRuntime::prepare_reload_with(
+                                engine,
+                                sessions,
+                                records,
+                                move || {
+                                    compile_tx.send(()).unwrap();
+                                    release_rx.blocking_recv().unwrap();
+                                },
+                            )
+                            .await
+                        },
+                    )
+                    .await
+                    .unwrap();
+                drop(first_changes);
+                close_retired_sessions(retired).await;
+            }
+        });
+        compile_rx.await.unwrap();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (acquired_tx, mut acquired_rx) = tokio::sync::mpsc::unbounded_channel();
+        let second = tokio::spawn({
+            let shared = shared.clone();
+            let store = store.clone();
+            let plugin_id = record.id.clone();
+            async move {
+                started_tx.send(()).unwrap();
+                let changes = shared.change_guard().await;
+                acquired_tx.send(()).unwrap();
+                store
+                    .set_plugin_enabled(&plugin_id, true, "enabled")
+                    .await
+                    .unwrap();
+                let retired = shared.reload_under_guard(&store, &changes).await.unwrap();
+                drop(changes);
+                close_retired_sessions(retired).await;
+            }
+        });
+        started_rx.await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), acquired_rx.recv())
+                .await
+                .is_err()
+        );
+        release_tx.send(()).unwrap();
+        first.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), acquired_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        second.await.unwrap();
+
+        assert!(store.plugin(&record.id).await.unwrap().unwrap().enabled);
+        assert!(shared.read().await.sessions.contains_key(&record.id));
+    }
 
     fn single_worker() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()

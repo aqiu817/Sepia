@@ -250,7 +250,7 @@ async fn rpc_rejects_encoded_paths_outside_the_plugin_namespace() {
         .await
         .unwrap();
     let state = AppState::for_testing(store.clone()).await;
-    state.plugins.write().await.reload(&store).await.unwrap();
+    state.plugins.reload_from_store(&store).await.unwrap();
     let address = serve(app(state.clone())).await;
     let base = format!("http://{address}");
     let (client, cookie) = admin(address, &state).await;
@@ -327,7 +327,7 @@ async fn invalid_wasm_install_is_rejected_without_poisoning_reload() {
     bad_record.manifest.id = "bad-module".into();
     bad_record.wasm = b"\0asmINVALID".to_vec();
     store.insert_plugin(&bad_record, false).await.unwrap();
-    state.plugins.write().await.reload(&store).await.unwrap();
+    state.plugins.reload_from_store(&store).await.unwrap();
     let bad = store.plugin("bad-module").await.unwrap().unwrap();
     assert_eq!(bad.status, "error");
     assert!(!bad.enabled);
@@ -982,7 +982,7 @@ async fn upgrade_migration_runs_new_module_and_keeps_old_version_on_failure() {
         .set_plugin_enabled("echo", true, "enabled")
         .await
         .unwrap();
-    state.plugins.write().await.reload(&store).await.unwrap();
+    state.plugins.reload_from_store(&store).await.unwrap();
     let upgraded = install(&client, &base, &cookie, migration_package("2.0.0", "{}")).await;
     assert_eq!(upgraded.status, 202, "{upgraded:?}");
     assert_eq!(upgraded.job["phase"], "done", "{upgraded:?}");
@@ -1037,7 +1037,7 @@ async fn upgrade_migration_runs_new_module_and_keeps_old_version_on_failure() {
         .set_plugin_enabled("echo", true, "enabled")
         .await
         .unwrap();
-    state.plugins.write().await.reload(&store).await.unwrap();
+    state.plugins.reload_from_store(&store).await.unwrap();
 
     // The new module's migration fails inside the job: the record is stored
     // only after the migration succeeded, so the job ends failed and the
@@ -2090,7 +2090,7 @@ async fn plugin_fetch_health_uses_actual_wasm_http_sends_even_when_guest_lies_or
         let mut record = store.plugin("probe").await.unwrap().unwrap();
         record.wasm = fetch_verdict_wasm(&format!("{target}/fetch"), sends, synthetic_status, trap);
         store.insert_plugin(&record, true).await.unwrap();
-        state.plugins.write().await.reload(&store).await.unwrap();
+        state.plugins.reload_from_store(&store).await.unwrap();
         *mode.lock().unwrap() = wire_status;
         store
             .record_proxy_outcome(entry.id, true, 0, "reset", 100, 60)
@@ -2178,7 +2178,7 @@ async fn plugin_fetch_health_uses_actual_wasm_http_sends_even_when_guest_lies_or
         let mut record = store.plugin("probe").await.unwrap().unwrap();
         record.wasm = fetch_verdict_wasm(&format!("{target}/fetch"), sends, status, trap);
         store.insert_plugin(&record, true).await.unwrap();
-        state.plugins.write().await.reload(&store).await.unwrap();
+        state.plugins.reload_from_store(&store).await.unwrap();
         for probe in [false, true] {
             store
                 .record_proxy_outcome(entry.id, true, 0, "reset", 100, 60)
@@ -2251,7 +2251,7 @@ async fn plugin_fetch_health_uses_actual_wasm_http_sends_even_when_guest_lies_or
     let mut record = store.plugin("probe").await.unwrap().unwrap();
     record.wasm = fetch_verdict_wasm(&format!("{target}/fetch"), 2, 200, false);
     store.insert_plugin(&record, true).await.unwrap();
-    state.plugins.write().await.reload(&store).await.unwrap();
+    state.plugins.reload_from_store(&store).await.unwrap();
     seed_failure(&store, dead_pool.id, dead.id).await;
     let result = sepia_gateway::plugin::provider_fetch(
         &state,

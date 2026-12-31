@@ -37,6 +37,8 @@ pub struct ModelQuota {
     pub rpm: i64,
     pub tpm: i64,
 }
+
+pub(crate) const CLIENT_KEY_NOT_FOUND: &str = "client key not found";
 impl Store {
     pub async fn set_client_policy(
         &self,
@@ -57,6 +59,14 @@ impl Store {
         key_id: i64,
         policy: &ClientPolicy,
     ) -> Result<(), String> {
+        let exists = sqlx::query("SELECT id FROM client_keys WHERE id = ? AND deleting_at IS NULL")
+            .bind(key_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|error| error.to_string())?;
+        if exists.is_none() {
+            return Err(CLIENT_KEY_NOT_FOUND.into());
+        }
         for network in &policy.ip_whitelist {
             if network.parse::<IpAddr>().is_err() && ipnet::IpNet::from_str(network).is_err() {
                 return Err("invalid IP whitelist".into());

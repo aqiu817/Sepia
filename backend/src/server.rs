@@ -2127,6 +2127,9 @@ pub async fn relay(
         if max_attempts != 0 {
             break;
         }
+        if quota_error.is_some() {
+            break;
+        }
         if attempts_used > attempts_before_round {
             if !retryable_failure {
                 break;
@@ -2138,9 +2141,6 @@ pub async fn relay(
                 break;
             }
             continue;
-        }
-        if quota_error.is_some() {
-            break;
         }
         // No attempt ran: every key is cooling down (429/transport errors). Wait
         // for the earliest cooldown to expire and try again; without any cooldown

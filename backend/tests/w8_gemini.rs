@@ -204,7 +204,7 @@ impl Gateway {
             .unwrap()
             .plaintext;
         let state = AppState::for_testing(store.clone()).await;
-        state.plugins.write().await.reload(&store).await.unwrap();
+        state.plugins.reload_from_store(&store).await.unwrap();
         let address = serve(app(state.clone())).await;
         Self {
             directory,

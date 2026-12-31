@@ -29,6 +29,7 @@ use sepia_gateway::{
     store::PluginRecord,
 };
 use serde_json::json;
+use sqlx::Row;
 
 const SQLITE_FILE: &str = "backend-contract.db";
 const POSTGRES_URL: &str = "SEPIA_TEST_POSTGRES_URL";
@@ -1680,6 +1681,93 @@ async fn backend_contract(backend: Backend) {
         Some(expected),
         "{analytics}"
     );
+
+    let read_pool = sepia_gateway::database::DatabasePool::new(
+        sqlx::any::AnyPoolOptions::new()
+            .max_connections(1)
+            .connect(&backend.url())
+            .await
+            .unwrap(),
+        match &backend {
+            Backend::Sqlite(_) => DatabaseKind::Sqlite,
+            Backend::Server(url) if url.starts_with("postgres") => DatabaseKind::Postgres,
+            Backend::Server(_) => DatabaseKind::MySql,
+        },
+    );
+    let mut read_snapshot = read_pool.begin_read_snapshot().await.unwrap();
+    let endpoints =
+        sqlx::query("SELECT id FROM provider_endpoints WHERE provider_id = ? ORDER BY id")
+            .bind(provider.id)
+            .fetch_all(&mut read_snapshot)
+            .await
+            .unwrap();
+    assert_eq!(endpoints.len(), 1);
+    let endpoint_id: i64 = endpoints[0].get("id");
+    let initial_keys: Vec<Option<i64>> = sqlx::query_scalar(
+        "SELECT endpoint_id FROM provider_keys WHERE provider_id = ? ORDER BY id",
+    )
+    .bind(provider.id)
+    .fetch_all(&mut read_snapshot)
+    .await
+    .unwrap();
+    let side = sqlx::any::AnyPoolOptions::new()
+        .max_connections(1)
+        .connect(&backend.url())
+        .await
+        .unwrap();
+    let new_endpoint_id = store
+        .append_provider_endpoint(provider.id, "https://snapshot-new.example.test/v1")
+        .await
+        .unwrap();
+    store
+        .add_provider_key(
+            provider.id,
+            "sk-snapshot-new",
+            Some(&["scoped-b".to_string()]),
+            Some(new_endpoint_id),
+            &keys,
+        )
+        .await
+        .unwrap();
+    let visible_endpoints: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM provider_endpoints WHERE provider_id = ? ORDER BY id")
+            .bind(provider.id)
+            .fetch_all(&mut read_snapshot)
+            .await
+            .unwrap();
+    let visible_keys: Vec<Option<i64>> = sqlx::query_scalar(
+        "SELECT endpoint_id FROM provider_keys WHERE provider_id = ? ORDER BY id",
+    )
+    .bind(provider.id)
+    .fetch_all(&mut read_snapshot)
+    .await
+    .unwrap();
+    read_snapshot.commit().await.unwrap();
+    assert_eq!(visible_endpoints, vec![endpoint_id]);
+    assert_eq!(visible_keys, initial_keys);
+    assert_eq!(visible_keys, vec![Some(endpoint_id), Some(endpoint_id)]);
+    assert!(!visible_endpoints.contains(&new_endpoint_id));
+    let mark = backend.marks(1)[0].clone();
+    let committed_endpoints: Vec<i64> = sqlx::query_scalar(&format!(
+        "SELECT id FROM provider_endpoints WHERE provider_id = {mark} ORDER BY id"
+    ))
+    .bind(provider.id)
+    .fetch_all(&side)
+    .await
+    .unwrap();
+    let committed_keys: Vec<Option<i64>> = sqlx::query_scalar(&format!(
+        "SELECT endpoint_id FROM provider_keys WHERE provider_id = {mark} ORDER BY id"
+    ))
+    .bind(provider.id)
+    .fetch_all(&side)
+    .await
+    .unwrap();
+    assert_eq!(committed_endpoints, vec![endpoint_id, new_endpoint_id]);
+    assert_eq!(
+        committed_keys,
+        vec![Some(endpoint_id), Some(endpoint_id), Some(new_endpoint_id)]
+    );
+    side.close().await;
 
     store.clear_requests(None).await.unwrap();
     assert!(store.requests().await.unwrap().is_empty());

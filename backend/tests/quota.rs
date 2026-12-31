@@ -435,6 +435,7 @@ struct QuotaGateway {
     address: std::net::SocketAddr,
     hits: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     fail_a: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    retry_a: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -447,10 +448,16 @@ impl Drop for QuotaGateway {
 }
 
 async fn quota_gateway() -> QuotaGateway {
+    quota_gateway_with_protocol(ProviderProtocol::OpenAI).await
+}
+
+async fn quota_gateway_with_protocol(protocol: ProviderProtocol) -> QuotaGateway {
     use axum::response::IntoResponse;
     let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let fail_a = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let retry_a = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let handler_fail_a = fail_a.clone();
+    let handler_retry_a = retry_a.clone();
     let handler_hits = hits.clone();
     let upstream = axum::Router::new().fallback(axum::routing::any(
         move |axum::Json(body): axum::Json<serde_json::Value>| {
@@ -459,8 +466,16 @@ async fn quota_gateway() -> QuotaGateway {
             async move {
                 let model = body["model"].as_str().unwrap().to_string();
                 hits.lock().unwrap().push(model.clone());
-                if model == "candidate-a" && fail_a.load(std::sync::atomic::Ordering::SeqCst) {
-                    return axum::http::StatusCode::NOT_FOUND.into_response();
+                if model == "candidate-a" {
+                    if fail_a.load(std::sync::atomic::Ordering::SeqCst) {
+                        return axum::http::StatusCode::NOT_FOUND.into_response();
+                    }
+                    if handler_retry_a
+                        .compare_exchange(1, 0, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst)
+                        .is_ok()
+                    {
+                        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
                 }
                 axum::Json(serde_json::json!({
                     "id":"quota-response", "object":"chat.completion", "model":model,
@@ -479,7 +494,7 @@ async fn quota_gateway() -> QuotaGateway {
         .create_provider(
             sepia_gateway::NewProvider {
                 name: "quota-upstream".into(),
-                protocol: ProviderProtocol::OpenAI,
+                protocol,
                 endpoint: format!("http://{upstream}/v1"),
                 models: vec!["candidate-a".into(), "candidate-b".into()],
                 plugin_id: None,
@@ -526,6 +541,7 @@ async fn quota_gateway() -> QuotaGateway {
         address,
         hits,
         fail_a,
+        retry_a,
         tasks: vec![upstream_task, gateway_task],
     }
 }
@@ -924,6 +940,68 @@ async fn model_reassignment_is_atomic_and_checks_split_budget_without_recharging
     gateway.store.settle_quota_amount(&a1, 0, 0).await.unwrap();
     gateway.store.settle_quota_amount(&a2, 0, 0).await.unwrap();
     assert_eq!(gateway.store.amount_used(key.id).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn unlimited_retry_returns_quota_denial_after_same_round_retryable_failure() {
+    let gateway = quota_gateway_with_protocol(ProviderProtocol::OpenAIChatOnly).await;
+    gateway
+        .store
+        .set_setting("max_attempts", &serde_json::json!(0))
+        .await
+        .unwrap();
+    gateway
+        .state
+        .snapshots
+        .refresh(&gateway.store)
+        .await
+        .unwrap();
+    gateway
+        .candidates(&["candidate-a", "candidate-b"], "priority")
+        .await;
+    gateway
+        .retry_a
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let key = gateway
+        .store
+        .create_client_key(quota_key("unlimited-quota-denial"))
+        .await
+        .unwrap();
+    gateway
+        .store
+        .set_client_policy(
+            key.id,
+            &sepia_gateway::policy::ClientPolicy {
+                model_quotas: [(
+                    "candidate-b".into(),
+                    sepia_gateway::policy::ModelQuota { rpm: 0, tpm: 1 },
+                )]
+                .into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        reqwest::Client::new()
+            .post(format!("http://{}/v1/chat/completions", gateway.address))
+            .bearer_auth(&key.plaintext)
+            .json(&serde_json::json!({"model":"smart","max_tokens":1,"messages":[{"role":"user","content":"abcd"}]}))
+            .send(),
+    )
+    .await
+    .expect("the quota denial request must terminate")
+    .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(*gateway.hits.lock().unwrap(), ["candidate-a"]);
+    let requests = gateway.store.requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].status, "quota_denied");
+    let attempts = gateway.store.attempts(&requests[0].id).await.unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].status, "retry");
 }
 
 #[tokio::test]

@@ -695,15 +695,36 @@ mod tests {
 
     async fn load_installation(store: Store) -> (AppState, Arc<Hub>) {
         let state = AppState::for_testing(store).await;
-        state
-            .plugins
-            .write()
-            .await
-            .reload(&state.store)
-            .await
-            .unwrap();
+        state.plugins.reload_from_store(&state.store).await.unwrap();
         let hub = state.plugins.read().await.sessions[PLUGIN].clone();
         (state, hub)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn runtime_readers_continue_while_retired_hub_close_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, hub, _) = installation(&dir).await;
+        let peers = hub.peers.lock().await;
+        state
+            .store
+            .set_plugin_enabled(PLUGIN, false, "disabled")
+            .await
+            .unwrap();
+        let plugins = state.plugins.clone();
+        let store = state.store.clone();
+        let reload = tokio::spawn(async move { plugins.reload_from_store(&store).await });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if !state.plugins.read().await.sessions.contains_key(PLUGIN) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("retired hub close held the runtime write lock");
+        drop(peers);
+        reload.await.unwrap().unwrap();
     }
 
     async fn installation(dir: &tempfile::TempDir) -> (AppState, Arc<Hub>, String) {

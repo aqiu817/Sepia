@@ -995,7 +995,11 @@ impl Store {
 
     /// Builds the configuration snapshot a primary hands to its replicas.
     pub async fn config_snapshot(&self, keys: &KeyStore) -> Result<ConfigSnapshot, String> {
-        let mut transaction = self.pool.begin().await.map_err(|e| e.to_string())?;
+        let mut transaction = self
+            .pool
+            .begin_read_snapshot()
+            .await
+            .map_err(|error| error.to_string())?;
         let mut tables = Vec::with_capacity(SYNCED_TABLES.len());
         for spec in SYNCED_TABLES {
             tables.push(read_table(&mut transaction, spec.name, keys).await?);
@@ -1715,17 +1719,35 @@ async fn fetch_snapshot(primary_url: &str, token: &str) -> Result<ConfigSnapshot
 
 /// Reloads what the runtime derived from the configuration the sync replaced.
 pub async fn refresh_after_sync(state: &AppState) {
-    if let Err(message) = state.snapshots.refresh(&state.store).await {
-        eprintln!("replica snapshot refresh failed: {message}");
+    let changes = state.plugins.change_guard().await;
+    let retired = refresh_after_sync_under_guard(state, &changes).await;
+    drop(changes);
+    match retired {
+        Ok(retired) => crate::plugin::SharedRuntime::close_retired_sessions(retired).await,
+        Err(error) => eprintln!("replica runtime refresh failed: {error}"),
     }
-    if let Err(message) = state.plugins.write().await.reload(&state.store).await {
-        eprintln!("replica plugin reload failed: {message}");
-    }
+}
+
+async fn refresh_after_sync_under_guard(
+    state: &AppState,
+    changes: &tokio::sync::OwnedMutexGuard<()>,
+) -> Result<Vec<std::sync::Arc<crate::plugin_session::Hub>>, String> {
+    state
+        .snapshots
+        .refresh(&state.store)
+        .await
+        .map_err(|error| format!("replica snapshot refresh failed: {error}"))?;
+    let retired = state
+        .plugins
+        .reload_under_guard(&state.store, changes)
+        .await
+        .map_err(|error| format!("replica plugin reload failed: {error}"))?;
     if let Ok(ids) = state.store.proxy_entry_ids().await {
         state.proxies.prune_clients(&ids);
     }
     // An empty domain list asks every open console to refresh everything.
     state.events.publish(&[]);
+    Ok(retired)
 }
 
 /// Checks the primary and, when its configuration changed (or `force`),
@@ -1788,21 +1810,32 @@ pub async fn sync_once(
         job.set_phase("snapshot");
     }
     let snapshot = fetch_snapshot(&link.primary_url, &token).await?;
+    let changes = state.plugins.change_guard().await;
     if let Some(job) = job {
         job.set_phase("apply");
     }
-    let applied = state
+    let applied = match state
         .store
         .apply_config_snapshot(&snapshot, &state.keys)
         .await
-        .map_err(|error| {
+    {
+        Ok(applied) => applied,
+        Err(error) => {
+            drop(changes);
             eprintln!("replica sync failed to apply the snapshot: {error}");
-            SyncFailure::Apply
-        })?;
+            return Err(SyncFailure::Apply);
+        }
+    };
     if let Some(job) = job {
         job.set_phase("refresh");
     }
-    refresh_after_sync(state).await;
+    let retired = refresh_after_sync_under_guard(state, &changes).await;
+    drop(changes);
+    let retired = retired.map_err(|error| {
+        eprintln!("replica runtime refresh failed: {error}");
+        SyncFailure::Apply
+    })?;
+    crate::plugin::SharedRuntime::close_retired_sessions(retired).await;
     if let Err(error) = state
         .store
         .record_replica_sync_success(snapshot.version)

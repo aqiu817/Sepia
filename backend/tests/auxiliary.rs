@@ -1,4 +1,4 @@
-use axum::{Router, extract::State, response::IntoResponse, routing::any};
+use axum::{Json, Router, extract::State, response::IntoResponse, routing::any};
 use sepia_gateway::{
     KeyStore, NewProvider, NewRoute, ProviderProtocol, Store, UpsertClientKey,
     server::{AppState, app},
@@ -487,6 +487,113 @@ async fn auxiliary_json_routes_use_the_selected_model_before_rewriting() {
         assert_eq!(body["model"], "embed-wire");
         assert_eq!(body["input"], json!(["kept"]));
     }
+}
+
+#[tokio::test]
+async fn unlimited_auxiliary_retry_returns_quota_denial_after_same_round_503() {
+    let hits = Arc::new(Mutex::new(Vec::<String>::new()));
+    let upstream_hits = hits.clone();
+    let upstream = serve(Router::new().fallback(move |Json(body): Json<Value>| {
+        let hits = upstream_hits.clone();
+        async move {
+            let model = body["model"].as_str().unwrap_or_default().to_string();
+            hits.lock().unwrap().push(model.clone());
+            if model == "candidate-a"
+                && hits.lock().unwrap().iter().filter(|hit| *hit == "candidate-a").count() == 1
+            {
+                return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            Json(json!({"object":"list","data":[],"model":model,"usage":{"prompt_tokens":1,"total_tokens":1}})).into_response()
+        }
+    }))
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("aux-quota-retry.db"))
+        .await
+        .unwrap();
+    store.set_setting("max_attempts", &json!(0)).await.unwrap();
+    let provider = store
+        .create_provider(
+            NewProvider {
+                name: "aux-quota-retry".into(),
+                protocol: ProviderProtocol::OpenAIChatOnly,
+                endpoint: format!("http://{upstream}/v1"),
+                models: vec!["candidate-a".into(), "candidate-b".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "upstream-key",
+            &[],
+            &KeyStore::testing(),
+        )
+        .await
+        .unwrap();
+    store
+        .create_route(NewRoute {
+            slug: "aux-quota".into(),
+            name: "aux-quota".into(),
+            description: String::new(),
+            patterns: vec!["*".into()],
+            provider_id: provider.id,
+            model: "candidate-a".into(),
+            is_default: true,
+            list_members: false,
+            candidates: vec![
+                (provider.id, "candidate-a".into()),
+                (provider.id, "candidate-b".into()),
+            ],
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+    let key = store
+        .create_client_key(UpsertClientKey {
+            name: "aux-quota-retry".into(),
+            models: vec!["*".into()],
+            token_limit: 0,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap();
+    store
+        .set_client_policy(
+            key.id,
+            &sepia_gateway::policy::ClientPolicy {
+                model_quotas: [(
+                    "candidate-b".into(),
+                    sepia_gateway::policy::ModelQuota { rpm: 0, tpm: 1 },
+                )]
+                .into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let address = serve(app(AppState::for_testing(store.clone()).await)).await;
+
+    let response = tokio::time::timeout(
+        Duration::from_secs(8),
+        reqwest::Client::new()
+            .post(format!("http://{address}/v1/embeddings"))
+            .bearer_auth(key.plaintext)
+            .json(&json!({"model":"aux-quota","input":"hello"}))
+            .send(),
+    )
+    .await
+    .expect("the auxiliary quota denial request must terminate")
+    .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(*hits.lock().unwrap(), ["candidate-a"]);
+    let request = store.requests().await.unwrap().pop().unwrap();
+    assert_eq!(request.status, "quota_denied");
+    let attempts = store.attempts(&request.id).await.unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].status, "retry");
 }
 
 #[tokio::test]

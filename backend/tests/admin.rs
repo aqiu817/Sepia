@@ -148,6 +148,24 @@ async fn management_requires_session_and_client_secret_is_returned_once() {
         .await
         .unwrap();
     assert_eq!(updated_provider.status(), 200);
+    let missing_pool = client
+        .put(url(&format!("/api/v1/providers/{provider_id}")))
+        .header("cookie", &cookie)
+        .json(&json!({
+            "name":"Protocol update",
+            "protocol":"anthropic",
+            "endpoint":"http://127.0.0.1:9000/v1",
+            "models":["model"],
+            "secret":"upstream-secret",
+            "group_id":"official",
+            "enabled":true,
+            "proxy_pool_id":999999
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_pool.status(), 400);
+    drop(missing_pool);
     let providers: Value = client
         .get(url("/api/v1/providers"))
         .header("cookie", &cookie)
@@ -193,6 +211,82 @@ async fn management_requires_session_and_client_secret_is_returned_once() {
         .await
         .unwrap();
     assert_eq!(requests.status(), 200);
+}
+
+#[tokio::test]
+async fn provider_proxy_pool_lookup_storage_error_returns_500() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("proxy-pool-lookup-error.db"))
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(
+        axum::serve(
+            listener,
+            app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .into_future(),
+    );
+    let client = reqwest::Client::new();
+    let url = |path: &str| format!("http://{address}{path}");
+    client
+        .post(url("/api/v1/auth/bootstrap"))
+        .json(&json!({"username":"admin","password":"correct horse","token":"test"}))
+        .send()
+        .await
+        .unwrap();
+    let login = client
+        .post(url("/api/v1/auth/login"))
+        .json(&json!({"username":"admin","password":"correct horse"}))
+        .send()
+        .await
+        .unwrap();
+    let cookie = login
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let created: Value = client
+        .post(url("/api/v1/providers"))
+        .header("cookie", &cookie)
+        .json(&json!({"name":"proxy lookup","protocol":"openai","endpoint":"http://127.0.0.1:9/v1","models":["m"],"secret":"upstream-secret","group_id":"official","enabled":true}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = created["id"].as_i64().unwrap();
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!(
+            "sqlite://{}",
+            directory
+                .path()
+                .join("proxy-pool-lookup-error.db")
+                .display()
+        ))
+        .await
+        .unwrap();
+    sqlx::query("DROP TABLE proxy_pools")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let response = client
+        .put(url(&format!("/api/v1/providers/{id}")))
+        .header("cookie", &cookie)
+        .json(&json!({"name":"proxy lookup","protocol":"openai","endpoint":"http://127.0.0.1:9/v1","models":["m"],"secret":"upstream-secret","group_id":"official","enabled":true,"proxy_pool_id":1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 500);
 }
 
 #[tokio::test]
@@ -1388,6 +1482,29 @@ async fn client_key_update_edits_metadata_and_preserves_secret() {
         .await
         .unwrap();
     assert_eq!(policy.status(), 200);
+    let missing_policy = client
+        .post(url("/api/v1/keys/999999/policy"))
+        .header("cookie", &cookie)
+        .json(&json!({"ip_whitelist":[],"model_quotas":{},"allowed_groups":[],"excluded_providers":[]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_policy.status(), 404);
+    let policy_pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!(
+            "sqlite://{}",
+            directory.path().join("key-edit.db").display()
+        ))
+        .await
+        .unwrap();
+    let policy_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM client_key_policies WHERE client_key_id = 999999")
+            .fetch_one(&policy_pool)
+            .await
+            .unwrap();
+    policy_pool.close().await;
+    assert_eq!(policy_rows, 0);
     client
         .post(url("/api/v1/users"))
         .header("cookie", &cookie)

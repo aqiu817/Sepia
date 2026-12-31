@@ -294,8 +294,6 @@ async fn run(
     job.set_phase("validating");
     state
         .plugins
-        .read()
-        .await
         .validate_module(&record.manifest, wasm)
         .await?;
     // Migration always runs against the replacement, but preserves the
@@ -332,10 +330,21 @@ async fn run(
             .map_err(|message| format!("plugin migration failed: {message}"))?;
     }
     job.set_phase("storing");
+    let changes = state.plugins.change_guard().await;
+    let latest = state.store.plugin(&record.id).await?;
+    if !review.matches(latest.as_ref()) {
+        return Err("plugin changed during installation before storing, review it again".into());
+    }
     state
         .store
         .insert_plugin_checked(record, replace, reviewed_sha256)
         .await?;
     job.set_phase("reloading");
-    state.plugins.write().await.reload(&state.store).await
+    let retired = state
+        .plugins
+        .reload_under_guard(&state.store, &changes)
+        .await?;
+    drop(changes);
+    crate::plugin::SharedRuntime::close_retired_sessions(retired).await;
+    Ok(())
 }

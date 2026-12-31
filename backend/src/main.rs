@@ -246,9 +246,10 @@ async fn start_gateway(
             .await
             .map_err(|_| "configuration snapshot failed")?,
     );
-    let mut runtime = sepia_gateway::plugin::PluginRuntime::new()?;
-    runtime
-        .reload(&store)
+    let runtime = sepia_gateway::plugin::PluginRuntime::new()?;
+    let plugins = sepia_gateway::plugin::shared(runtime);
+    plugins
+        .reload_from_store(&store)
         .await
         .map_err(|_| "plugin state loading failed")?;
     let bootstrap_token = std::fs::read_to_string(sepia_gateway::bootstrap::token_path(directory))
@@ -275,7 +276,7 @@ async fn start_gateway(
     let listener = tokio::net::TcpListener::bind(&address)
         .await
         .map_err(|_| "gateway listen address unavailable")?;
-    let epoch_ticker = runtime.spawn_epoch_ticker();
+    let epoch_ticker = plugins.read().await.spawn_epoch_ticker();
     let state = AppState {
         store,
         all_time_cache: sepia_gateway::analytics_cache::AllTimeCache::default(),
@@ -300,7 +301,7 @@ async fn start_gateway(
             .unwrap_or_else(|_| sepia_gateway::metadata::DEFAULT_LITELLM_SOURCE.into()),
         openrouter_source: std::env::var("SEPIA_OPENROUTER_SOURCE")
             .unwrap_or_else(|_| sepia_gateway::metadata::DEFAULT_OPENROUTER_SOURCE.into()),
-        plugins: sepia_gateway::plugin::shared(runtime),
+        plugins,
         routing_stats: sepia_gateway::strategy::RoutingStats::shared(),
         proxies: sepia_gateway::proxy::ProxyRuntime::shared(),
         tunnels: sepia_gateway::tunnel::shared(),

@@ -71,13 +71,7 @@ async fn install_observers(state: &AppState) {
             .await
             .unwrap();
     }
-    state
-        .plugins
-        .write()
-        .await
-        .reload(&state.store)
-        .await
-        .unwrap();
+    state.plugins.reload_from_store(&state.store).await.unwrap();
 }
 
 async fn setup(upstream: SocketAddr) -> (AppState, String, tempfile::TempDir) {

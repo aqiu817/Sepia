@@ -2595,15 +2595,14 @@ async fn update_provider(
         None => existing.proxy_pool_id,
         Some(value) => value,
     };
-    if let Some(pool_id) = proxy_pool_id
-        && state
-            .store
-            .proxy_pool(pool_id)
-            .await
-            .unwrap_or(None)
-            .is_none()
-    {
-        return error(StatusCode::BAD_REQUEST, "proxy pool not found");
+    if let Some(pool_id) = proxy_pool_id {
+        match state.store.proxy_pool(pool_id).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return error(StatusCode::BAD_REQUEST, "proxy pool not found"),
+            Err(message) => {
+                return error(StatusCode::INTERNAL_SERVER_ERROR, message);
+            }
+        }
     }
     let mut endpoint = input.endpoint.trim().to_string();
     let endpoint_saves = if input.mode == "unified" || !input.endpoints.is_empty() {
@@ -3650,7 +3649,17 @@ async fn set_policy(
 ) -> Response {
     match state.store.set_client_policy(id, &policy).await {
         Ok(()) => StatusCode::OK.into_response(),
-        Err(message) => error(StatusCode::BAD_REQUEST, message),
+        Err(message) if message == crate::policy::CLIENT_KEY_NOT_FOUND => {
+            error(StatusCode::NOT_FOUND, message)
+        }
+        Err(message)
+            if message.starts_with("model quotas")
+                || message == "invalid IP whitelist"
+                || message == "model group not found" =>
+        {
+            error(StatusCode::BAD_REQUEST, message)
+        }
+        Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
 }
 async fn model_groups(State(state): State<AppState>) -> Response {
@@ -4437,8 +4446,11 @@ async fn set_plugin_enabled(
     Query(review): Query<PluginReview>,
     Enabled(enabled): Enabled,
 ) -> Response {
-    let Some(record) = state.store.plugin(&id).await.ok().flatten() else {
-        return error(StatusCode::NOT_FOUND, "plugin not found");
+    let plugin_changes = state.plugins.change_guard().await;
+    let record = match state.store.plugin(&id).await {
+        Ok(Some(record)) => record,
+        Ok(None) => return error(StatusCode::NOT_FOUND, "plugin not found"),
+        Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
     };
     if record.status == "uninstalling" {
         return error(StatusCode::CONFLICT, "plugin is uninstalling");
@@ -4460,17 +4472,30 @@ async fn set_plugin_enabled(
     } else if let Err(message) = state.store.set_plugin_enabled(&id, enabled, status).await {
         return error(StatusCode::BAD_REQUEST, message);
     }
-    if let Err(message) = state.plugins.write().await.reload(&state.store).await {
-        return error(StatusCode::INTERNAL_SERVER_ERROR, message);
-    }
+    let retired = match state
+        .plugins
+        .reload_under_guard(&state.store, &plugin_changes)
+        .await
+    {
+        Ok(retired) => retired,
+        Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    };
+    drop(plugin_changes);
+    crate::plugin::SharedRuntime::close_retired_sessions(retired).await;
     let event = if enabled {
         "plugin.enabled"
     } else {
         "plugin.disabled"
     };
     if record.enabled != enabled && record.manifest.has_event(event) {
-        let runtime = state.plugins.read().await;
         let selection = crate::plugin::host_http_client(&state).await;
+        let runtime = {
+            let runtime = state.plugins.read().await;
+            runtime.invocation_snapshot(&id)
+        };
+        let Some(runtime) = runtime else {
+            return error(StatusCode::CONFLICT, "plugin runtime is unavailable");
+        };
         if let Err(message) = crate::plugin::invoke_with_selection(
             &state,
             &runtime,
@@ -4495,12 +4520,14 @@ async fn set_plugin_config(
     if !config.is_object() {
         return error(StatusCode::BAD_REQUEST, "config must be an object");
     }
+    let _plugin_changes = state.plugins.change_guard().await;
     if let Err(message) = state.store.set_plugin_config(&id, &config).await {
         return error(StatusCode::BAD_REQUEST, message);
     }
     StatusCode::OK.into_response()
 }
 async fn delete_plugin(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let plugin_changes = state.plugins.change_guard().await;
     if let Err(message) = state
         .store
         .set_plugin_enabled(&id, false, "uninstalling")
@@ -4508,12 +4535,21 @@ async fn delete_plugin(State(state): State<AppState>, Path(id): Path<String>) ->
     {
         return error(StatusCode::BAD_REQUEST, message);
     }
-    if let Err(message) = state.plugins.write().await.reload(&state.store).await {
-        return error(StatusCode::INTERNAL_SERVER_ERROR, message);
-    }
+    let retired = match state
+        .plugins
+        .reload_under_guard(&state.store, &plugin_changes)
+        .await
+    {
+        Ok(retired) => retired,
+        Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    };
     if let Err(message) = state.store.delete_plugin(&id).await {
+        drop(plugin_changes);
+        crate::plugin::SharedRuntime::close_retired_sessions(retired).await;
         return error(StatusCode::BAD_REQUEST, message);
     }
+    drop(plugin_changes);
+    crate::plugin::SharedRuntime::close_retired_sessions(retired).await;
     StatusCode::OK.into_response()
 }
 async fn plugin_ui_bundle(State(state): State<AppState>, Path(id): Path<String>) -> Response {
@@ -4599,9 +4635,15 @@ async fn plugin_rpc(
     } else {
         None
     };
-    let runtime = state.plugins.read().await;
-    let session = runtime.sessions.get(&id);
-    let _serial = match session {
+    let (runtime, session) = {
+        let runtime = state.plugins.read().await;
+        let Some(invocation) = runtime.invocation_snapshot(&id) else {
+            return error(StatusCode::CONFLICT, "plugin runtime is unavailable");
+        };
+        let session = runtime.sessions.get(&id).cloned();
+        (invocation, session)
+    };
+    let _serial = match &session {
         Some(hub) => Some(hub.rpc.lock().await),
         None => None,
     };

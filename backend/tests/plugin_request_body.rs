@@ -241,13 +241,7 @@ async fn upstream_hook_body_reaches_legacy_provider_request_without_bypassing_mo
     install(&state,"body-hook","relay.request.before_upstream",&["relay:write"],static_guest(json!({"body":{
         "model":"hook-model","messages":[{"role":"user","content":"hook {text}"}],"max_tokens":37,"temperature":0.3,"custom_string":"hook-value"
     }})),&origin).await;
-    state
-        .plugins
-        .write()
-        .await
-        .reload(&state.store)
-        .await
-        .unwrap();
+    state.plugins.reload_from_store(&state.store).await.unwrap();
     let mut request = Request::builder().method("POST").uri("/v1/chat/completions")
         .header("authorization",format!("Bearer {}",key.plaintext)).header("content-type","application/json")
         .body(Body::from(json!({"model":"chat","max_tokens":17,"messages":[{"role":"user","content":"original"}],"custom_string":"original"}).to_string())).unwrap();

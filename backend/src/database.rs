@@ -130,6 +130,27 @@ impl DatabasePool {
         })
     }
 
+    /// Starts a transaction with a stable read snapshot for multi-table exports.
+    /// Unlike `begin`, this does not take the process-wide write lock.
+    pub async fn begin_read_snapshot(&self) -> Result<DatabaseTransaction<'static>, sqlx::Error> {
+        let mut connection = self.pool.acquire().await?;
+        if self.kind == DatabaseKind::MySql {
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                .execute(&mut *connection)
+                .await?;
+        }
+        let mut transaction = sqlx::Transaction::<Any>::begin(connection, None).await?;
+        if self.kind == DatabaseKind::Postgres {
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                .execute(&mut *transaction)
+                .await?;
+        }
+        Ok(DatabaseTransaction {
+            transaction,
+            kind: self.kind,
+        })
+    }
+
     pub async fn begin_with(
         &self,
         statement: &'static str,
