@@ -748,17 +748,57 @@ impl Store {
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(())
     }
-    /// Deletes the whole request history (attempts and bodies cascade) under
-    /// the SAME batched write-lock contract as `Store::prune_requests`: a
-    /// single `DELETE FROM requests` over multi-GiB captured bodies holds the
-    /// write lock past sqlx's 5 s busy_timeout and starves every concurrent
+    /// Deletes the request history (attempts and bodies cascade) under the
+    /// SAME batched write-lock contract as `Store::prune_requests`: a single
+    /// `DELETE FROM requests` over multi-GiB captured bodies holds the write
+    /// lock past sqlx's 5 s busy_timeout and starves every concurrent
     /// `begin_request` (the 2026-12-06 production incident shape). The
     /// admin's clear job (`job`) is told the count after every batch; the
     /// batch size and the pause between batches are part of that contract.
+    ///
+    /// `keep_stats` (issue #34) clears the DETAILS only: every closed hour is
+    /// rolled first, the rows of the open current hour stay (their statistics
+    /// would otherwise have a gap), and the hourly rollup with its watermarks
+    /// survives. The default clear empties the rollup with the requests.
     pub async fn clear_requests(
         &self,
         job: Option<&crate::request_clear::RequestClearJob>,
+        keep_stats: bool,
     ) -> Result<(), String> {
+        if keep_stats {
+            let cutoff_hour = crate::rollup::floor_hour(chrono::Utc::now());
+            self.roll_history_down_to(cutoff_hour).await?;
+            let first_request_at: Option<String> =
+                sqlx::query_scalar("SELECT MIN(created_at) FROM requests")
+                    .fetch_one(&self.pool)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            let cutoff = cutoff_hour.to_rfc3339();
+            let mut deleted = 0u64;
+            loop {
+                let affected = sqlx::query(
+                    "DELETE FROM requests WHERE id IN (SELECT id FROM requests WHERE created_at < ? LIMIT 100)",
+                )
+                .bind(&cutoff)
+                .execute(&self.pool)
+                .await
+                .map_err(|e| e.to_string())?
+                .rows_affected();
+                deleted += affected;
+                if let Some(job) = job {
+                    job.add_deleted(affected);
+                }
+                if affected < 100 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            if deleted > 0 {
+                self.record_details_pruned(cutoff_hour, first_request_at.as_deref())
+                    .await?;
+            }
+            return Ok(());
+        }
         loop {
             let affected =
                 sqlx::query("DELETE FROM requests WHERE id IN (SELECT id FROM requests LIMIT 100)")

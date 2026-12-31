@@ -1,4 +1,6 @@
 import { ApiError } from './api.ts'
+import type { WindowEcho } from './analytics.ts'
+import { heatmapBuckets } from './overview-heatmap.ts'
 
 /** The key-login panel of one client key (`GET /api/v1/auth/key`): that key's own limits, its all-time usage and the quota counters its limits are checked against. */
 export type KeyPanelData = {
@@ -27,6 +29,63 @@ export type KeyPanelData = {
 }
 
 export const KEY_PANEL_PATH = '/api/v1/auth/key'
+export const KEY_REQUESTS_PATH = '/api/v1/auth/key/requests'
+export const KEY_SERIES_PATH = '/api/v1/auth/key/series'
+
+/** One row of the key's recent-requests list (`GET /api/v1/auth/key/requests`): the key holder's own traffic — time, model, status, latency, tokens and cost, never upstream or client details. */
+export type KeyRecentRequest = {
+  id: string
+  created_at: string
+  model: string
+  status: string
+  latency_ms: number
+  input_tokens: number
+  output_tokens: number
+  cost_micros: number
+}
+
+export type KeyRecentRequestsResponse = { requests: KeyRecentRequest[] }
+
+/** The trend windows the key panel offers. */
+export const keySeriesPeriods = ['24 hours', '7 days', '30 days'] as const
+export type KeySeriesPeriod = (typeof keySeriesPeriods)[number]
+
+/** One usage bucket of the key's own trend (`GET /api/v1/auth/key/series`). Buckets without traffic are omitted — the console zero-fills them. */
+export type KeyUsageSeriesRow = {
+  time: string
+  requests: number
+  input_tokens: number
+  output_tokens: number
+  cost_micros: number
+}
+
+export type KeyUsageSeriesResponse = {
+  period: string
+  window: WindowEcho
+  series: KeyUsageSeriesRow[]
+}
+
+/** One contiguous trend bucket: tokens are input + output; a quiet bucket is zero. */
+export type KeyUsageBucket = { time: string; requests: number; tokens: number; cost_micros: number }
+
+/** The key's trend on the gateway's own contiguous grid (the response's `window` echo bounds it; missing buckets are zero). Rows outside the window are not drawn. Without a response the legacy sliding 24-hour grid answers all zeros. */
+export function keySeriesBuckets(
+  response: KeyUsageSeriesResponse | null | undefined,
+  now: Date,
+): KeyUsageBucket[] {
+  const rows = response?.series ?? []
+  const points = rows.map((row) => ({ time: row.time, requests: row.requests }))
+  const byTime = new Map(rows.map((row) => [row.time, row]))
+  return heatmapBuckets(response?.period ?? '24 hours', points, now, undefined, response?.window).map((bucket) => {
+    const row = byTime.get(bucket.time)
+    return {
+      time: bucket.time,
+      requests: bucket.requests,
+      tokens: row ? row.input_tokens + row.output_tokens : 0,
+      cost_micros: row?.cost_micros ?? 0,
+    }
+  })
+}
 
 /** Where the tab keeps the client key it signed in with: session storage, so the key leaves when the tab closes. */
 const STORAGE_KEY = 'sepia.key-login.v1'

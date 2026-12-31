@@ -11,6 +11,7 @@ export type PlazaChannel = {
   protocol: string
   enabled: boolean
   keyCount: number
+  tokens: number
   inputPriceMicros: number | null
   outputPriceMicros: number | null
   cacheReadPriceMicros: number | null
@@ -73,6 +74,7 @@ export type ApiCatalogModel = {
     protocol: string
     enabled: boolean
     key_count: number
+    tokens?: number
     input_price_micros: number | null
     output_price_micros: number | null
     cache_read_price_micros: number | null
@@ -191,6 +193,7 @@ export function mapCatalog(entries: ApiCatalogModel[]): PlazaModel[] {
       protocol: channel.protocol,
       enabled: channel.enabled,
       keyCount: channel.key_count,
+      tokens: channel.tokens ?? 0,
       inputPriceMicros: channel.input_price_micros,
       outputPriceMicros: channel.output_price_micros,
       cacheReadPriceMicros: channel.cache_read_price_micros,

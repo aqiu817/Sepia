@@ -15,9 +15,10 @@ import { privacyFindingRows, privacyKinds } from '../privacy'
 import { bodyPreview, BODY_PREVIEW_CHARS } from '../request-body'
 import { isActiveStatus, statusMeta, type StatusTone } from '../status'
 import type { TranslationKey } from '../i18n'
-import { OriginSiteBadge, ProviderCell, StatusBadge, ThinkingBadge } from './UI'
+import { InfoTip, OriginSiteBadge, ProviderCell, StatusBadge, ThinkingBadge } from './UI'
 import { formatUsdString } from '../display-format.ts'
 import { formatCount } from '../usage'
+import { endpointMeta } from '../request-protocol'
 
 type Bodies = { request_body: string; response_body: string | null }
 
@@ -126,6 +127,7 @@ function AttemptsList({ request }: { request: RequestRecord }) {
         <ol className="attempt-list">
           {records.map((attempt, index) => {
             const outcome = attemptStatus(attempt.status)
+            const protocolMeta = attempt.protocol ? endpointMeta[attempt.protocol] : undefined
             const [diagnostic, ...message] = attempt.error?.startsWith('upstream HTTP ')
               ? attempt.error.split('\n') : [attempt.error]
             return (
@@ -136,6 +138,7 @@ function AttemptsList({ request }: { request: RequestRecord }) {
                   <code className="mono attempt-model" title={attempt.model}>
                     {attempt.model}
                   </code>
+                  {protocolMeta && <span className="muted">{t(protocolMeta.label)}</span>}
                   <span className={`status-text tone-${outcome.tone}`}>{t(outcome.labelKey)}</span>
                   <span className="attempt-duration tabular">{attempt.latencyMs} ms</span>
                 </div>
@@ -325,6 +328,7 @@ function SavedBodies({ request }: { request: RequestRecord }) {
 export function RequestDetails({ request }: { request: RequestRecord }) {
   const t = useTranslation()
   const locale = useLocale()
+  const served = request.servedProtocol ? endpointMeta[request.servedProtocol] : undefined
   return (
     <div className="request-details-layout">
       <dl className="request-details">
@@ -345,6 +349,12 @@ export function RequestDetails({ request }: { request: RequestRecord }) {
           <dd>
             <ProviderCell name={request.provider} />
           </dd>
+        </div>
+        <div>
+          <dt>
+            {t('servedProtocol')} <InfoTip text={t('servedProtocolHint')} />
+          </dt>
+          <dd>{served ? t(served.label) : '—'}</dd>
         </div>
         <div>
           <dt>{t('route')}</dt>

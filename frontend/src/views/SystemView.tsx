@@ -3,6 +3,7 @@ import { Check, ExternalLink, Github, RefreshCw, Server } from 'lucide-react'
 import { useLocale, useTranslation, useWorkspace } from '../workspace'
 import { api } from '../api'
 import { formatBackupSize } from '../backup'
+import { UPDATE_HINT_EVENT, useUpdateHint } from '../use-update-hint'
 import {
   followUpdate,
   formatVersion,
@@ -17,6 +18,8 @@ import {
   type UpdateStatus,
 } from '../self-update'
 import { SectionHeading, StatusText } from '../components/UI'
+import { SiteStatusCard } from '../components/SiteStatusCard'
+import { UpdateMirrorsEditor } from '../components/UpdateMirrorsEditor'
 
 // System information is its own destination (the reference console lists it
 // under Control): the gateway build, the self-update flow and the workspace
@@ -25,6 +28,9 @@ export function SystemView() {
   const { settings, version, session, providers, routes, plugins, clientKeys } = useWorkspace()
   const t = useTranslation()
   const locale = useLocale()
+  // The hook's hint (the gateway's cached lookup) decides whether the ignored
+  // version is still the newest one; the page's own check is not needed for that.
+  const { hint: updateHint, ignoredVersion, restore: restoreUpdate } = useUpdateHint()
   const isAdmin = session?.role === 'admin' && session.can_edit
   const [updateCheck, setUpdateCheck] = useState<UpdateCheckResult | null>(null)
   const [updatePhase, setUpdatePhase] = useState<'idle' | 'checking' | 'applying' | 'restarting'>('idle')
@@ -41,6 +47,8 @@ export function SystemView() {
     setUpdateError('')
     try {
       setUpdateCheck(await api<UpdateCheckResult>('/api/v1/update/check'))
+      // The check also refreshed the gateway's cached lookup behind the topbar's update icon.
+      window.dispatchEvent(new Event(UPDATE_HINT_EVENT))
     } catch (cause) {
       setUpdateError(cause instanceof Error ? cause.message : String(cause))
     } finally {
@@ -202,6 +210,7 @@ export function SystemView() {
               </button>
             </div>
           </div>
+          {isAdmin && <UpdateMirrorsEditor />}
           {updateJob && updateActive(updateJob) && (
             <div className="update-progress" role="status" aria-live="polite">
               <div className="update-progress-row">
@@ -334,6 +343,17 @@ export function SystemView() {
           </div>
         </section>
       </div>
+
+      <SiteStatusCard />
+
+      {ignoredVersion && updateHint?.latest_version === ignoredVersion && (
+        <p className="setting-note">
+          {t('updateHintIgnoredNote', { version: formatVersion(ignoredVersion) })}
+          <button type="button" className="button text-button" onClick={restoreUpdate}>
+            {t('updateHintRestore')}
+          </button>
+        </p>
+      )}
 
       {updateCheck?.update_available && (
         <section className="settings-card glass-panel">

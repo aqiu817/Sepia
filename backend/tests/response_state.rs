@@ -123,6 +123,142 @@ async fn previous_response_replays_ordered_tool_history() {
 }
 
 #[tokio::test]
+async fn response_timestamps_come_from_the_gateway_and_survive_retrieval() {
+    let (address, _, key, directory) =
+        gateway(Router::new().route("/v1/chat/completions", post(|| async { reply("ok") }))).await;
+    let client = reqwest::Client::new();
+    let url = format!("http://{address}/v1/responses");
+    let before = chrono::Utc::now().timestamp();
+    let created: Value = client
+        .post(&url)
+        .bearer_auth(&key)
+        .json(&json!({"model":"chat","input":"test","created_at":1,"completed_at":2}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let after = chrono::Utc::now().timestamp();
+    let id = created["id"].as_str().unwrap();
+    let pool = sqlx::sqlite::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        directory.path().join("responses.db").display()
+    ))
+    .await
+    .unwrap();
+    let (started, saved): (String, String) =
+        sqlx::query_as("SELECT created_at,response_json FROM api_responses WHERE id=?")
+            .bind(id.strip_prefix("resp_").unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let started = chrono::DateTime::parse_from_rfc3339(&started)
+        .unwrap()
+        .timestamp();
+    assert_eq!(created["created_at"], started);
+    assert!(started >= before);
+    assert!((started..=after).contains(&created["completed_at"].as_i64().unwrap()));
+    assert_eq!(serde_json::from_str::<Value>(&saved).unwrap(), created);
+    let fetched: Value = client
+        .get(format!("{url}/{id}"))
+        .bearer_auth(&key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fetched, created);
+}
+
+#[tokio::test]
+async fn response_timestamps_for_legacy_json_and_replay_use_saved_dates() {
+    let (address, store, key, directory) = gateway(Router::new()).await;
+    store
+        .create_response(1, "legacy", "chat", true, None, None, &json!({}), &[])
+        .await
+        .unwrap();
+    let pool = sqlx::sqlite::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        directory.path().join("responses.db").display()
+    ))
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE api_responses SET created_at='1970-01-01T01:00:12.987+01:00' WHERE id='legacy'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let queued: Value = reqwest::Client::new()
+        .get(format!("http://{address}/v1/responses/resp_legacy"))
+        .bearer_auth(key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let body = json!({"object":"response","status":"completed","created_at":0,"completed_at":0});
+    let events = [
+        json!({"type":"response.created","response":{"object":"response","status":"in_progress","completed_at":null}}),
+        json!({"type":"response.output_text.delta","delta":"ok"}),
+        json!({"type":"response.completed","response":body}),
+    ];
+    sqlx::query("UPDATE api_responses SET status='completed',response_json=?,stream_events_json=?,updated_at='1970-01-01T00:00:34.123Z' WHERE id='legacy'")
+        .bind(body.to_string())
+        .bind(serde_json::to_string(&events).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let saved = store.response(1, "legacy").await.unwrap().unwrap();
+    let response = saved.response_json.unwrap();
+    assert_eq!(response["created_at"], 12);
+    assert_eq!(response["completed_at"], 34);
+    assert_eq!(queued["created_at"], 12);
+    assert_eq!(queued.get("completed_at"), Some(&Value::Null));
+    assert_eq!(saved.stream_events[0]["response"]["created_at"], 12);
+    assert_eq!(
+        saved.stream_events[0]["response"]["completed_at"],
+        Value::Null
+    );
+    assert_eq!(saved.stream_events[1], events[1]);
+    assert_eq!(saved.stream_events[2]["response"], response);
+
+    // Real protocol timestamps are not placeholders; keep their original precision.
+    let precise =
+        json!({"object":"response","status":"completed","created_at":12.5,"completed_at":33.75});
+    let replay = vec![json!({"type":"response.completed","response":precise})];
+    sqlx::query("UPDATE api_responses SET response_json=?,stream_events_json=? WHERE id='legacy'")
+        .bind(precise.to_string())
+        .bind(serde_json::to_string(&replay).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let saved = store.response(1, "legacy").await.unwrap().unwrap();
+    assert_eq!(saved.response_json.unwrap(), precise);
+    assert_eq!(saved.stream_events, replay);
+}
+
+#[test]
+fn response_timestamps_incomplete_stream_has_no_completion_time() {
+    use sepia_gateway::{
+        protocol::{FinishReason, StreamEvent},
+        responses::StreamEncoder,
+    };
+    let mut encoder = StreamEncoder::new("test".into(), "chat".into());
+    let events = response_events(&encoder.encode(&[StreamEvent::Stop(FinishReason::Length)]));
+    let terminal = &events.last().unwrap()["response"];
+    assert_eq!(terminal["status"], "incomplete");
+    assert_eq!(terminal.get("completed_at"), Some(&Value::Null));
+    assert!(terminal["created_at"].as_i64().unwrap() > 0);
+    assert_eq!(terminal["created_at"], events[0]["response"]["created_at"]);
+}
+
+#[tokio::test]
 async fn background_response_is_polled_and_terminal_cancel_is_a_noop() {
     let upstream = Router::new().route(
         "/v1/chat/completions",
@@ -147,6 +283,9 @@ async fn background_response_is_polled_and_terminal_cancel_is_a_noop() {
         Some("queued" | "in_progress")
     ));
     let id = created["id"].as_str().unwrap();
+    let started = created["created_at"].as_i64().unwrap();
+    assert!(started > 0);
+    assert_eq!(created.get("completed_at"), Some(&Value::Null));
     let mut completed = None;
     for _ in 0..20 {
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -159,13 +298,17 @@ async fn background_response_is_polled_and_terminal_cancel_is_a_noop() {
             .json()
             .await
             .unwrap();
+        assert_eq!(current["created_at"], started);
         if current["status"] == "completed" {
             completed = Some(current);
             break;
         }
+        assert_eq!(current.get("completed_at"), Some(&Value::Null));
     }
+    let completed = completed.unwrap();
+    assert!(completed["completed_at"].as_i64().unwrap() >= started);
     assert_eq!(
-        completed.unwrap()["output"][0]["content"][0]["text"],
+        completed["output"][0]["content"][0]["text"],
         "Background done"
     );
     let cancelled = client
@@ -191,7 +334,13 @@ async fn background_response_is_polled_and_terminal_cancel_is_a_noop() {
         .unwrap();
     let events = response_events(&replay);
     assert_eq!(events[0]["response"]["id"], id);
+    assert_eq!(events[0]["response"]["created_at"], started);
     assert_eq!(events.last().unwrap()["type"], "response.completed");
+    assert_eq!(events.last().unwrap()["response"]["created_at"], started);
+    assert_eq!(
+        events.last().unwrap()["response"]["completed_at"],
+        completed["completed_at"]
+    );
     assert_eq!(
         events.last().unwrap()["response"]["output"][0]["content"][0]["text"],
         "Background done"
@@ -259,6 +408,8 @@ async fn running_background_response_can_be_cancelled() {
         .await
         .unwrap();
     assert_eq!(current["status"], "cancelled");
+    assert_eq!(current["created_at"], created["created_at"]);
+    assert_eq!(current.get("completed_at"), Some(&Value::Null));
     assert_ne!(current["output"][0]["content"][0]["text"], "too late");
 }
 
@@ -440,6 +591,9 @@ async fn unstored_response_cannot_be_retrieved() {
         .await
         .unwrap();
     assert_eq!(created["store"], false);
+    let started = created["created_at"].as_i64().unwrap();
+    assert!(started > 0);
+    assert!(created["completed_at"].as_i64().unwrap() >= started);
     assert_eq!(created["output"][0]["content"][0]["text"], "private");
     let response = client
         .get(format!(
@@ -462,6 +616,18 @@ async fn conversation_items_are_scoped_and_paginated() {
     assert_eq!(created.status(), 200, "{}", created.text().await.unwrap());
     let conversation: Value = created.json().await.unwrap();
     let id = conversation["id"].as_str().unwrap();
+    assert!(conversation["created_at"].as_i64().unwrap() > 0);
+    let updated: Value = client
+        .post(format!("http://{address}/v1/conversations/{id}"))
+        .bearer_auth(&key)
+        .json(&json!({"metadata":{"topic":"updated"}}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(updated["created_at"], conversation["created_at"]);
     let listed = client
         .get(format!(
             "http://{address}/v1/conversations/{id}/items?limit=1&order=asc"
@@ -1079,6 +1245,16 @@ async fn response_replay_preserves_complete_stream_and_exclusive_cursor() {
         let events = response_events(&body);
         let id = events[0]["response"]["id"].as_str().unwrap();
         assert_eq!(events[0]["type"], "response.created");
+        let started = events[0]["response"]["created_at"].as_i64().unwrap();
+        assert!(started > 0);
+        assert_eq!(events[0]["response"]["completed_at"], Value::Null);
+        let terminal = &events.last().unwrap()["response"];
+        assert_eq!(terminal["created_at"], started);
+        if failed {
+            assert_eq!(terminal["completed_at"], Value::Null);
+        } else {
+            assert!(terminal["completed_at"].as_i64().unwrap() >= started);
+        }
         assert!(
             events
                 .iter()
@@ -1333,6 +1509,10 @@ async fn failed_conversation_commit_never_publishes_response_success() {
             assert_eq!(response.status(), 200);
             let events = response_events(&response.text().await.unwrap());
             assert_eq!(events.last().unwrap()["type"], "response.failed");
+            assert_eq!(
+                events.last().unwrap()["response"]["completed_at"],
+                Value::Null
+            );
             Some(events)
         } else {
             assert_eq!(response.status(), 500);
@@ -1744,6 +1924,8 @@ async fn startup_recovery_fails_orphaned_responses_and_preserves_terminals() {
         let stored = restarted.response(key_id, id).await.unwrap().unwrap();
         assert_eq!(stored.status, "failed", "{id}");
         let body = stored.response_json.expect("persisted failed body");
+        assert!(body["created_at"].as_i64().is_some_and(|time| time > 0));
+        assert_eq!(body.get("completed_at"), Some(&Value::Null));
         assert_eq!(body["status"], "failed", "{id}");
         assert_eq!(body["error"]["code"], "server_error", "{id}");
         assert!(body["error"]["message"].is_string(), "{id}");

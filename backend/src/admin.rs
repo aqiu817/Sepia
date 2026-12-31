@@ -333,6 +333,12 @@ struct FingerprintInput {
     model: String,
 }
 #[derive(Deserialize)]
+struct ContextProbeInput {
+    model: String,
+    #[serde(default)]
+    key_id: Option<i64>,
+}
+#[derive(Deserialize)]
 pub struct RouteInput {
     slug: String,
     name: String,
@@ -700,8 +706,53 @@ async fn site_value(state: &AppState, session: &AdminSession) -> Result<Value, S
         "local": {"providers": providers, "routes": routes, "keys": keys},
         "sync_interval_seconds": crate::replication::SYNC_INTERVAL.as_secs(),
     });
+    let now = chrono::Utc::now();
+    if let Some(link) = &link
+        && let Some(object) = value.get_mut("link").and_then(Value::as_object_mut)
+    {
+        // The primary's state as this replica last saw it: `never` before the
+        // first answer, `online` while it keeps answering, else `offline`.
+        object.insert(
+            "contact_state".into(),
+            json!(crate::replication::presence(
+                link.last_contact_at.as_deref(),
+                now
+            )),
+        );
+    }
+    // Each replica's state as this primary last saw it. Every role gets the
+    // counts; only administrators see which replicas they belong to.
+    let config_version = value["config_version"].as_i64().unwrap_or(0);
+    let pairings = state.store.pairings().await?;
+    let (mut online, mut behind, mut outdated) = (0, 0, 0);
+    let mut described = Vec::with_capacity(pairings.len());
+    for pairing in &pairings {
+        let is_online =
+            crate::replication::presence(pairing.last_seen_at.as_deref(), now) == "online";
+        let is_behind = pairing
+            .sync_version
+            .is_none_or(|version| version < config_version);
+        let is_outdated = pairing
+            .replica_version
+            .as_deref()
+            .is_some_and(|version| version != crate::self_update::CURRENT_VERSION);
+        online += usize::from(is_online);
+        behind += usize::from(is_behind);
+        outdated += usize::from(is_outdated);
+        let mut entry = serde_json::to_value(pairing).map_err(|e| e.to_string())?;
+        entry["online"] = json!(is_online);
+        entry["behind"] = json!(is_behind);
+        entry["outdated"] = json!(is_outdated);
+        described.push(entry);
+    }
+    value["replicas"] = json!({
+        "total": pairings.len(),
+        "online": online,
+        "behind": behind,
+        "outdated": outdated,
+    });
     if session.role == UserRole::Admin {
-        value["pairings"] = json!(state.store.pairings().await?);
+        value["pairings"] = json!(described);
     }
     Ok(value)
 }
@@ -1020,7 +1071,11 @@ async fn backup_recovery_setup(
             state.keys.clone(),
             input.recovery_password.clone(),
         );
+        // A disconnected request must not leave an old-key write running
+        // past the restore's final check of the settings it will retain.
+        let activity = state.maintenance().track();
         crate::backup::blocking(move || {
+            let _activity = activity;
             crate::backup::configure_recovery(&directory, &keys, &phrase)
         })
         .await
@@ -1252,26 +1307,33 @@ async fn backup_import_begin(
     // An upload nothing has been written to for a day was abandoned; a live
     // one keeps its file, so two uploads no longer discard each other.
     const ABANDONED_UPLOAD: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
-    let stale = std::fs::read_dir(&dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with(".upload-") && name.ends_with(".part"))
-        })
-        .filter(|path| {
-            std::fs::metadata(path)
-                .and_then(|metadata| metadata.modified())
+    for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some(id) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(".upload-"))
+            .and_then(|name| name.strip_suffix(".part"))
+            .filter(|id| valid_upload_id(id))
+        else {
+            continue;
+        };
+        let path = entry.path();
+        let abandoned = || {
+            std::fs::symlink_metadata(&path)
                 .ok()
+                .filter(|metadata| metadata.is_file())
+                .and_then(|metadata| metadata.modified().ok())
                 .and_then(|modified| modified.elapsed().ok())
                 .is_some_and(|idle| idle > ABANDONED_UPLOAD)
-        })
-        .collect::<Vec<_>>();
-    for path in stale {
-        let _ = std::fs::remove_file(path);
+        };
+        // Never take the writer away from a fresh upload. A resumed chunk
+        // might have just finished, so recheck the age under the same guard.
+        if abandoned()
+            && let Some(_writer) = state.backup_import_jobs.try_writer(id)
+            && abandoned()
+        {
+            let _ = std::fs::remove_file(&path);
+        }
     }
     let id = hex::encode(rand::random::<[u8; 16]>());
     let part = upload_part_path(&state.data_directory, &id);
@@ -1389,6 +1451,9 @@ async fn backup_import_abort(
     if !valid_upload_id(&query.upload_id) {
         return StatusCode::NO_CONTENT.into_response();
     }
+    let Some(_writer) = state.backup_import_jobs.try_writer(&query.upload_id) else {
+        return error(StatusCode::CONFLICT, "backup upload busy or sealed");
+    };
     let _ = std::fs::remove_file(upload_part_path(&state.data_directory, &query.upload_id));
     StatusCode::NO_CONTENT.into_response()
 }
@@ -1587,14 +1652,8 @@ async fn providers(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSession>,
 ) -> Response {
-    let providers = match state.store.providers().await {
-        Ok(providers) => providers,
-        Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
-    };
-    // The keys, mode, addresses, sync state and monitor of every provider
-    // come from one read per table instead of five reads per provider.
-    let details = match state.store.provider_list_details().await {
-        Ok(details) => details,
+    let (providers, details) = match state.store.provider_list().await {
+        Ok(list) => list,
         Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
     };
     let ProviderListDetails {
@@ -1606,7 +1665,6 @@ async fn providers(
     } = details;
     let mut output = Vec::with_capacity(providers.len());
     for provider in providers {
-        // A provider deleted between the two reads is no longer listed.
         let Some(mode) = modes.get(&provider.id) else {
             continue;
         };
@@ -1784,8 +1842,11 @@ async fn cancel_provider_model_sync(
 ) -> Response {
     match state.model_sync_jobs.running(id) {
         Some(job) => {
-            job.cancel();
-            (StatusCode::ACCEPTED, Json(job.snapshot())).into_response()
+            if job.try_cancel() {
+                (StatusCode::ACCEPTED, Json(job.snapshot())).into_response()
+            } else {
+                error(StatusCode::CONFLICT, "model sync is already writing")
+            }
         }
         None => error(StatusCode::CONFLICT, "no model sync in progress"),
     }
@@ -2033,6 +2094,32 @@ pub(crate) async fn model_catalog_value(state: &AppState) -> Result<Value, Strin
         crate::normalize::ModelNormalizer::new(&rules),
     );
     let (source, fetched_at) = state.store.catalog_meta().await?;
+    // All-time served tokens per provider: ONE window read of the
+    // `served_provider` dimension (successful requests only) for the whole
+    // catalog, never one query per channel. `from = None` starts at
+    // MIN(created_at); the read rolls at most READ_ROLL_HOURS closed hours
+    // itself and scans every hour outside the rollup coverage raw, so the
+    // first catalog reads after the rollup upgrade — or on a long history
+    // the background task has not walked back yet — can be slow until
+    // coverage catches up. Answers stay exact either way.
+    let served_tokens: std::collections::HashMap<i64, i64> = state
+        .store
+        .rollup_window(
+            &[crate::rollup::SERVED_PROVIDER_DIM],
+            None,
+            None,
+            crate::rollup::Bucket::None,
+            None,
+        )
+        .await?
+        .iter()
+        .filter_map(|row| {
+            row.group
+                .parse::<i64>()
+                .ok()
+                .map(|id| (id, row.input_tokens + row.output_tokens))
+        })
+        .collect();
     let mut models: Vec<(String, serde_json::Value)> = Vec::new();
     for provider in &providers {
         let keys = keys.remove(&provider.id).unwrap_or_default();
@@ -2047,6 +2134,7 @@ pub(crate) async fn model_catalog_value(state: &AppState) -> Result<Value, Strin
                 "protocol": provider.protocol,
                 "enabled": provider.enabled,
                 "key_count": keys.iter().filter(|key| key.models.as_ref().is_none_or(|models| models.iter().any(|item| item == model))).count(),
+                "tokens": served_tokens.get(&provider.id).copied().unwrap_or(0),
                 "input_price_micros": price.and_then(|(_, _, input, _, _, _)| (*input > 0).then_some(*input)),
                 "output_price_micros": price.and_then(|(_, _, _, output, _, _)| (*output > 0).then_some(*output)),
                 "cache_read_price_micros": price.and_then(|(_, _, _, _, cache, _)| (*cache > 0).then_some(*cache)),
@@ -2599,8 +2687,15 @@ async fn update_provider(
         match state.store.proxy_pool(pool_id).await {
             Ok(Some(_)) => {}
             Ok(None) => return error(StatusCode::BAD_REQUEST, "proxy pool not found"),
-            Err(message) => {
-                return error(StatusCode::INTERNAL_SERVER_ERROR, message);
+            Err(cause) => {
+                eprintln!(
+                    "management: proxy pool lookup failed: {}",
+                    crate::db_settings::sanitize_error(&cause)
+                );
+                return error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "proxy pool lookup failed",
+                );
             }
         }
     }
@@ -2706,6 +2801,9 @@ async fn update_provider(
                 return response;
             }
             StatusCode::OK.into_response()
+        }
+        Err(message) if message == crate::store::PROVIDER_KEY_CONFLICT => {
+            error(StatusCode::CONFLICT, message)
         }
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
@@ -2957,8 +3055,21 @@ async fn usage_series(
         Ok(key_id) => key_id,
         Err(bad) => return key_scope_error(bad),
     };
+    match usage_series_value(&state, period, group_by, from, to, key_id).await {
+        Ok(series) => Json(series).into_response(),
+        Err(message) => error(StatusCode::BAD_REQUEST, message),
+    }
+}
+pub(crate) async fn usage_series_value(
+    state: &AppState,
+    period: &str,
+    group_by: &str,
+    from: Option<&str>,
+    to: Option<&str>,
+    key_id: Option<i64>,
+) -> Result<Value, String> {
     let compute = || state.store.usage_series(period, group_by, from, to, key_id);
-    let result = if period == "all" {
+    if period == "all" {
         all_time_aggregate(
             &state.all_time_cache,
             format!("usage-series|{group_by}|{}", scope_key(key_id)),
@@ -2969,10 +3080,6 @@ async fn usage_series(
         .await
     } else {
         compute().await
-    };
-    match result {
-        Ok(series) => Json(series).into_response(),
-        Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
 }
 /// Live routing lane: per key/model aggregates over the last `window` seconds.
@@ -3083,6 +3190,7 @@ async fn requests(
         "to",
         "search",
         "status",
+        "key_id",
         "provider",
         "provider_attempted",
     ]
@@ -3097,6 +3205,10 @@ async fn requests(
             Ok(range) => range,
             Err(message) => return error(StatusCode::BAD_REQUEST, message),
         };
+        let key_id = match key_scope(&state, &query).await {
+            Ok(key_id) => key_id,
+            Err(bad) => return key_scope_error(bad),
+        };
         return match state
             .store
             .requests_page(
@@ -3107,6 +3219,7 @@ async fn requests(
                     to: to.as_deref(),
                     search: query.get("search").map(String::as_str),
                     status: query.get("status").map(String::as_str),
+                    key_id,
                     provider: query.get("provider").map(String::as_str),
                     provider_attempted: query
                         .get("provider_attempted")
@@ -3471,6 +3584,102 @@ async fn fingerprint_history(
         Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
 }
+/// Starts (or joins) the gateway's single context probe job for one provider
+/// model. Validation is synchronous; the filler probes run in the background
+/// and the console follows them through the GET below. Like the fingerprint
+/// diagnostic this publishes no SSE domain and writes no request records.
+async fn start_context_probe(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(input): Json<ContextProbeInput>,
+) -> Response {
+    let model = input.model.trim();
+    if model.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "model is required");
+    }
+    let provider = match state.store.provider(id).await {
+        Ok(provider) => provider,
+        Err(message) if message == "provider not found" => {
+            return error(StatusCode::NOT_FOUND, message);
+        }
+        Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    };
+    if !provider.models.iter().any(|candidate| candidate == model) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "provider does not serve this model",
+        );
+    }
+    if let Some(key_id) = input.key_id {
+        let keys = match state.store.provider_keys(id).await {
+            Ok(keys) => keys,
+            Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
+        };
+        let Some(key) = keys.iter().find(|key| key.id == key_id) else {
+            return error(StatusCode::BAD_REQUEST, "provider key not found");
+        };
+        if key
+            .models
+            .as_ref()
+            .is_some_and(|models| !models.iter().any(|item| item == model))
+        {
+            return error(StatusCode::BAD_REQUEST, crate::probe::NO_KEY_SERVES_MODEL);
+        }
+    }
+    // The advertised window comes from the same synced metadata the
+    // context-fit strategy reads; without it there is nothing to probe against.
+    let advertised = state
+        .snapshots
+        .get()
+        .contexts
+        .get(&crate::metadata::bare_id(model))
+        .copied();
+    let Some(advertised) = advertised else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "no synced context length for this model; sync model metadata first",
+        );
+    };
+    if advertised <= crate::context_probe::ADVERTISED_HEADROOM {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "synced context length is too small to probe",
+        );
+    }
+    let job = crate::context_probe::start(
+        &state,
+        provider,
+        model.to_string(),
+        advertised,
+        input.key_id,
+    );
+    (StatusCode::ACCEPTED, Json(job.snapshot())).into_response()
+}
+/// The gateway's newest context probe job, running or finished; `null` when
+/// this process has not probed. The snapshot names its provider and model.
+async fn context_probe_job(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    match state.store.provider(id).await {
+        Ok(_) => {}
+        Err(message) if message == "provider not found" => {
+            return error(StatusCode::NOT_FOUND, message);
+        }
+        Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    }
+    match state.context_probe_jobs.get() {
+        Some(job) => Json(job.snapshot()).into_response(),
+        None => Json(Value::Null).into_response(),
+    }
+}
+/// Cancels the running context probe: the in-flight probe finishes, but no
+/// further probe is sent and no result is reported.
+async fn cancel_context_probe(State(state): State<AppState>, Path(_id): Path<i64>) -> Response {
+    match state.context_probe_jobs.running() {
+        Some(job) if job.try_cancel() => {
+            (StatusCode::ACCEPTED, Json(job.snapshot())).into_response()
+        }
+        _ => error(StatusCode::CONFLICT, "no context probe in progress"),
+    }
+}
 async fn test_route(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
     let route = match state.store.routes().await {
         Ok(routes) => match routes.into_iter().find(|route| route.id == id) {
@@ -3647,19 +3856,24 @@ async fn set_policy(
     Path(id): Path<i64>,
     Json(policy): Json<crate::policy::ClientPolicy>,
 ) -> Response {
-    match state.store.set_client_policy(id, &policy).await {
+    use crate::policy::PolicyWriteError;
+    match state.store.set_client_policy_checked(id, &policy).await {
         Ok(()) => StatusCode::OK.into_response(),
-        Err(message) if message == crate::policy::CLIENT_KEY_NOT_FOUND => {
-            error(StatusCode::NOT_FOUND, message)
+        Err(cause) => {
+            let status = match &cause {
+                PolicyWriteError::MissingKey => StatusCode::NOT_FOUND,
+                PolicyWriteError::Invalid(_) => StatusCode::BAD_REQUEST,
+                PolicyWriteError::Storage(source) => {
+                    eprintln!(
+                        "management: client key policy storage failed: {}",
+                        crate::db_settings::sanitize_error(&source.to_string())
+                    );
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
+                PolicyWriteError::Encoding(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            error(status, cause.to_string())
         }
-        Err(message)
-            if message.starts_with("model quotas")
-                || message == "invalid IP whitelist"
-                || message == "model group not found" =>
-        {
-            error(StatusCode::BAD_REQUEST, message)
-        }
-        Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
 }
 async fn model_groups(State(state): State<AppState>) -> Response {
@@ -3752,7 +3966,8 @@ async fn update_settings(
     if let Err(message) = state.store.set_settings_batch(&input).await {
         return error(StatusCode::BAD_REQUEST, message);
     }
-    let retention_changed = input.contains_key("body_retention_days");
+    let retention_changed =
+        input.contains_key("body_retention_days") || input.contains_key("stats_retention_days");
     if let Some(response) = refresh_runtime_after_write(&state, &["settings"]).await {
         return response;
     }
@@ -3835,10 +4050,7 @@ async fn settings(State(state): State<AppState>) -> Response {
         Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
 }
-/// `period=all` aggregates are cached for the configured TTL: the first reader
-/// after expiry recomputes, readers arriving during that recomputation take
-/// the previous value, and only the very first read of a key can run twice
-/// concurrently.
+/// Console and MCP share the same validated `period=all` cache entries.
 async fn all_time_aggregate<F, Fut>(
     cache: &crate::analytics_cache::AllTimeCache,
     key: String,
@@ -3856,18 +4068,7 @@ where
     if let Some(group_by) = group_by {
         crate::settings::usage_group(group_by)?;
     }
-    if let Some(value) = cache.fresh(&key) {
-        return Ok(value);
-    }
-    let Some(refresh) = cache.try_refresh(&key) else {
-        if let Some(value) = cache.stale(&key) {
-            return Ok(value);
-        }
-        return compute().await;
-    };
-    let value = compute().await?;
-    refresh.store(value.clone());
-    Ok(value)
+    cache.get_or_compute(&key, compute).await
 }
 /// The `key_id` scope as a cache-key fragment; `-` is the unscoped read.
 fn scope_key(key_id: Option<i64>) -> String {
@@ -3892,12 +4093,25 @@ async fn analytics(
         Ok(key_id) => key_id,
         Err(bad) => return key_scope_error(bad),
     };
+    match analytics_value(&state, period, from, to, key_id, sections).await {
+        Ok(analytics) => Json(analytics).into_response(),
+        Err(message) => error(StatusCode::BAD_REQUEST, message),
+    }
+}
+pub(crate) async fn analytics_value(
+    state: &AppState,
+    period: &str,
+    from: Option<&str>,
+    to: Option<&str>,
+    key_id: Option<i64>,
+    sections: crate::settings::AnalyticsSections,
+) -> Result<Value, String> {
     let compute = || {
         state
             .store
             .analytics_for_sections(period, from, to, key_id, &sections)
     };
-    let result = if period == "all" {
+    if period == "all" {
         all_time_aggregate(
             &state.all_time_cache,
             format!("analytics|{}|{}", scope_key(key_id), sections.key()),
@@ -3908,10 +4122,6 @@ async fn analytics(
         .await
     } else {
         compute().await
-    };
-    match result {
-        Ok(analytics) => Json(analytics).into_response(),
-        Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
 }
 /// The Overview's year activity grid: daily buckets over the 53 Monday-first
@@ -3933,8 +4143,21 @@ async fn usage(
         Ok(key_id) => key_id,
         Err(bad) => return key_scope_error(bad),
     };
+    match usage_value(&state, period, group_by, from, to, key_id).await {
+        Ok(usage) => Json(usage).into_response(),
+        Err(message) => error(StatusCode::BAD_REQUEST, message),
+    }
+}
+pub(crate) async fn usage_value(
+    state: &AppState,
+    period: &str,
+    group_by: &str,
+    from: Option<&str>,
+    to: Option<&str>,
+    key_id: Option<i64>,
+) -> Result<Value, String> {
     let compute = || state.store.usage_for(period, group_by, from, to, key_id);
-    let result = if period == "all" {
+    if period == "all" {
         all_time_aggregate(
             &state.all_time_cache,
             format!("usage|{group_by}|{}", scope_key(key_id)),
@@ -3945,10 +4168,6 @@ async fn usage(
         .await
     } else {
         compute().await
-    };
-    match result {
-        Ok(usage) => Json(usage).into_response(),
-        Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
 }
 async fn audit(
@@ -4181,10 +4400,17 @@ async fn client_key_enabled(
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
 }
-async fn clear_requests(State(state): State<AppState>) -> Response {
+async fn clear_requests(
+    State(state): State<AppState>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
     // The rows go in batches off this request; a second call while the clear
-    // runs returns the running job.
-    let job = crate::request_clear::start_clear(&state);
+    // runs returns the running job. `keep_stats=1` clears the details only
+    // and keeps the hourly usage statistics (issue #34).
+    let keep_stats = query
+        .get("keep_stats")
+        .is_some_and(|value| value == "1" || value == "true");
+    let job = crate::request_clear::start_clear(&state, keep_stats);
     (StatusCode::ACCEPTED, Json(job.snapshot())).into_response()
 }
 
@@ -4736,6 +4962,7 @@ fn mutation_domains(path: &str, method: &axum::http::Method) -> Option<&'static 
     if !group_write
         && (path.ends_with("/test")
             || path.ends_with("/probe")
+            || path.ends_with("/context-probe")
             || path.ends_with("/refresh")
             || path.ends_with("/fingerprint"))
     {
@@ -4864,6 +5091,12 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route(
             "/providers/{id}/fingerprint/history",
             get(fingerprint_history),
+        )
+        .route(
+            "/providers/{id}/context-probe",
+            post(start_context_probe)
+                .get(context_probe_job)
+                .delete(cancel_context_probe),
         )
         .route(
             "/providers/{id}/model-sync",
@@ -5006,6 +5239,11 @@ pub fn router(state: AppState) -> Router<AppState> {
         )
         .route("/update/check", get(crate::self_update::check_update))
         .route("/update/status", get(crate::self_update::update_status))
+        .route("/update/hint", get(crate::self_update::update_hint))
+        .route(
+            "/update/mirrors/probe",
+            post(crate::self_update::update_mirrors_probe),
+        )
         .route("/update", post(crate::self_update::apply_update))
         .route("/users", get(users).post(create_user))
         .route("/users/{id}/role", post(set_user_role))
@@ -5050,6 +5288,8 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/auth/logout", post(logout))
         .route("/auth/session", get(session))
         .route("/auth/key", get(crate::key_login::key_panel))
+        .route("/auth/key/requests", get(crate::key_login::key_requests))
+        .route("/auth/key/series", get(crate::key_login::key_series))
         .route("/version", get(crate::self_update::version))
         .route(
             "/auth/passkey/login/options",
@@ -5589,11 +5829,118 @@ mod all_time_tests {
     #[tokio::test]
     async fn panicking_refresh_allows_retry() {
         let cache = AllTimeCache::default();
-        let refresh = all_time_aggregate(&cache, "k".into(), (None, None), None, || async {
-            panic!("computation failed")
+        // Catch the panic at the task boundary: a watch wait borrows its
+        // receiver mutably and is not UnwindSafe.
+        let owner = cache.clone();
+        let refresh = tokio::spawn(async move {
+            all_time_aggregate(&owner, "k".into(), (None, None), None, || async {
+                panic!("computation failed")
+            })
+            .await
         });
-        assert!(refresh.catch_unwind().await.is_err());
+        assert!(refresh.await.unwrap_err().is_panic());
         assert_retry_is_cached(&cache).await;
+    }
+
+    #[tokio::test]
+    async fn cold_readers_share_one_computation() {
+        let cache = AllTimeCache::default();
+        let calls = std::cell::Cell::new(0);
+        let read = || {
+            all_time_aggregate(&cache, "k".into(), (None, None), None, || async {
+                calls.set(calls.get() + 1);
+                tokio::task::yield_now().await;
+                Ok(json!({"requests": 1}))
+            })
+        };
+        let (first, second) = tokio::join!(read(), read());
+        assert_eq!(first.unwrap(), json!({"requests": 1}));
+        assert_eq!(second.unwrap(), json!({"requests": 1}));
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn waiting_readers_retry_after_cancellation_or_error_without_blocking_other_keys() {
+        for cancel in [true, false] {
+            let cache = AllTimeCache::default();
+            let (finish, wait) = tokio::sync::oneshot::channel::<()>();
+            let mut first = Box::pin(all_time_aggregate(
+                &cache,
+                "k".into(),
+                (None, None),
+                None,
+                || async {
+                    wait.await.unwrap();
+                    Err("query failed".into())
+                },
+            ));
+            assert!(first.as_mut().now_or_never().is_none());
+            let read = |key: &str| {
+                all_time_aggregate(&cache, key.into(), (None, None), None, || async {
+                    Ok(json!({"requests": 2}))
+                })
+            };
+            let mut second = std::pin::pin!(read("k"));
+            assert!(second.as_mut().now_or_never().is_none());
+            assert_eq!(
+                read("other").now_or_never().unwrap().unwrap()["requests"],
+                2
+            );
+            if cancel {
+                drop(first);
+            } else {
+                finish.send(()).unwrap();
+                assert_eq!(first.await.unwrap_err(), "query failed");
+            }
+            assert_eq!(second.await.unwrap()["requests"], 2);
+            assert_eq!(cache.fresh("k").unwrap()["requests"], 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_readers_do_not_wait_and_a_failed_refresh_keeps_the_old_value() {
+        let ttl = Duration::from_millis(100);
+        let cache = AllTimeCache::shared(ttl);
+        cache.store("k", json!({"requests": 0}));
+        tokio::time::sleep(ttl).await;
+        let (finish, wait) = tokio::sync::oneshot::channel::<()>();
+        let mut first = std::pin::pin!(all_time_aggregate(
+            &cache,
+            "k".into(),
+            (None, None),
+            None,
+            || async {
+                wait.await.unwrap();
+                Err("query failed".into())
+            }
+        ));
+        assert!(first.as_mut().now_or_never().is_none());
+        let second = all_time_aggregate(&cache, "k".into(), (None, None), None, || async {
+            panic!("a stale reader must not recompute")
+        });
+        assert_eq!(second.now_or_never().unwrap().unwrap()["requests"], 0);
+        finish.send(()).unwrap();
+        assert_eq!(first.await.unwrap_err(), "query failed");
+        assert_eq!(cache.stale("k").unwrap()["requests"], 0);
+        assert_retry_is_cached(&cache).await;
+    }
+
+    #[tokio::test]
+    async fn disabled_cache_never_serves_stale_during_a_concurrent_read() {
+        let cache = AllTimeCache::disabled();
+        cache.store("k", json!({"requests": 1}));
+        let mut first = std::pin::pin!(all_time_aggregate(
+            &cache,
+            "k".into(),
+            (None, None),
+            None,
+            std::future::pending
+        ));
+        assert!(first.as_mut().now_or_never().is_none());
+        let second = all_time_aggregate(&cache, "k".into(), (None, None), None, || async {
+            Ok(json!({"requests": 2}))
+        });
+        assert_eq!(second.now_or_never().unwrap().unwrap()["requests"], 2);
     }
 
     #[tokio::test]
@@ -5838,6 +6185,293 @@ mod login_limit_tests {
 }
 
 #[cfg(test)]
+mod configuration_tests {
+    use super::*;
+
+    async fn fixture() -> (tempfile::TempDir, AppState) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::Store::connect(&dir.path().join("config.db"))
+            .await
+            .unwrap();
+        (dir, AppState::for_testing(store).await)
+    }
+
+    async fn provider(state: &AppState) -> i64 {
+        state
+            .store
+            .create_provider(
+                NewProvider {
+                    name: "original".into(),
+                    protocol: crate::ProviderProtocol::OpenAI,
+                    endpoint: "https://original.test".into(),
+                    models: vec!["original".into()],
+                    plugin_id: None,
+                    mode: "single".into(),
+                    rewrite: Default::default(),
+                },
+                "first",
+                &[],
+                &state.keys,
+            )
+            .await
+            .unwrap()
+            .id
+    }
+
+    fn edit() -> Value {
+        json!({"name":"edited", "protocol":"openai", "endpoint":"https://edited.test",
+               "models":["edited"], "secret":""})
+    }
+
+    async fn save(state: &AppState, id: i64, body: Value) -> Response {
+        update_provider(
+            State(state.clone()),
+            Path(id),
+            Json(serde_json::from_value(body).unwrap()),
+        )
+        .await
+    }
+
+    // A separate writer commits between the first two reader checkouts. With a
+    // single read transaction the second checkout belongs to the next request.
+    async fn edit_after_first_read(state: &mut AppState) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let writer = state.store.pool.clone();
+        let raw = state.store.pool.raw();
+        let checkouts = AtomicUsize::new(0);
+        let pool = raw
+            .options()
+            .clone()
+            .max_connections(1)
+            .before_acquire(move |_, _| {
+                let edit = checkouts.fetch_add(1, Ordering::Relaxed) == 1;
+                let writer = writer.clone();
+                Box::pin(async move {
+                    if edit {
+                        let mut tx = writer.begin().await?;
+                        for sql in [
+                            "UPDATE providers SET name = 'edited', endpoint = 'https://edited.test'",
+                            "UPDATE provider_models SET model = 'edited'",
+                            "UPDATE provider_endpoints SET endpoint = 'https://edited.test'",
+                            "UPDATE provider_keys SET disabled = 1",
+                            "INSERT INTO provider_monitor (provider_id, enabled) SELECT id, 1 FROM providers",
+                            "INSERT INTO provider_model_sync (provider_id, enabled) SELECT id, 1 FROM providers",
+                            "INSERT OR REPLACE INTO workspace_settings (key, value) VALUES ('log_bodies', 'true')",
+                        ] {
+                            sqlx::query(sql).execute(&mut tx).await?;
+                        }
+                        tx.commit().await?;
+                    }
+                    Ok(true)
+                })
+            })
+            .connect_with((*raw.connect_options()).clone())
+            .await
+            .unwrap();
+        state.store.pool = crate::database::DatabasePool::new(pool, state.store.pool.kind());
+    }
+
+    #[tokio::test]
+    async fn provider_list_never_mixes_commits() {
+        let (_dir, mut state) = fixture().await;
+        provider(&state).await;
+        edit_after_first_read(&mut state).await;
+        for (name, count) in [("original", 1), ("edited", 0)] {
+            let session = AdminSession {
+                username: "test".into(),
+                role: UserRole::Admin,
+            };
+            let response = providers(State(state.clone()), Extension(session)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), 8192)
+                .await
+                .unwrap();
+            let list: Value = serde_json::from_slice(&bytes).unwrap();
+            let row = &list[0];
+            assert_eq!(row["name"], name);
+            assert_eq!(row["models"], json!([name]));
+            assert_eq!(row["endpoint"], row["endpoints"][0]["endpoint"]);
+            assert_eq!(row["key_count"], count);
+            assert_eq!(row["keys"].as_array().unwrap().len(), count);
+            assert_eq!(row["monitor"]["enabled"], name == "edited");
+            assert_eq!(row["auto_sync_models"], name == "edited");
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_snapshot_never_mixes_commits() {
+        let (_dir, mut state) = fixture().await;
+        let id = provider(&state).await;
+        edit_after_first_read(&mut state).await;
+        for name in ["original", "edited"] {
+            state.snapshots.refresh(&state.store).await.unwrap();
+            let snapshot = state.snapshots.get();
+            let row = &snapshot.providers[0];
+            assert_eq!(row.name, name);
+            assert_eq!(row.models, [name]);
+            assert_eq!(snapshot.log_bodies, name == "edited");
+            assert_eq!(
+                snapshot.provider_monitors.contains_key(&id),
+                name == "edited"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_proxy_lookup_is_not_an_unknown_pool() {
+        let (_dir, state) = fixture().await;
+        let store = &state.store;
+        let id = provider(&state).await;
+        let mut body = edit();
+        body["proxy_pool_id"] = json!(999999);
+        let missing = save(&state, id, body.clone()).await;
+        assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
+        let pool = store.create_proxy_pool("test", 2, 10).await.unwrap();
+        body["proxy_pool_id"] = json!(pool.id);
+        body["name"] = json!("bound");
+        assert_eq!(save(&state, id, body).await.status(), StatusCode::OK);
+        // Break only the lookup's entry count, not the binding or provider reads.
+        sqlx::query("ALTER TABLE proxy_entries RENAME TO unavailable")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let mut explicit = edit();
+        explicit["proxy_pool_id"] = json!(pool.id);
+        for input in [edit(), explicit] {
+            let response = save(&state, id, input).await;
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let bytes = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            let message = String::from_utf8_lossy(&bytes);
+            assert!(!message.contains("proxy_entries"));
+            assert!(!message.contains("not found"));
+        }
+        let unchanged = store.provider(id).await.unwrap();
+        assert_eq!(unchanged.name, "bound");
+        assert_eq!(unchanged.proxy_pool_id, Some(pool.id));
+        let mut clear = edit();
+        clear["proxy_pool_id"] = Value::Null;
+        assert_eq!(save(&state, id, clear).await.status(), StatusCode::OK);
+        assert_eq!(store.provider(id).await.unwrap().proxy_pool_id, None);
+    }
+
+    #[tokio::test]
+    async fn policy_requires_a_key_that_is_not_being_deleted() {
+        let (_dir, state) = fixture().await;
+        let store = &state.store;
+        let write = |id| set_policy(State(state.clone()), Path(id), Json(Default::default()));
+        assert_eq!(write(999999).await.status(), StatusCode::NOT_FOUND);
+        let id = store
+            .create_client_key(UpsertClientKey {
+                name: "policy".into(),
+                models: vec![],
+                token_limit: 0,
+                max_amount_micros: 0,
+                rpm: 0,
+                tpm: 0,
+                expires_at: None,
+                secret: None,
+            })
+            .await
+            .unwrap()
+            .id;
+        store.revoke_client_key(id).await.unwrap();
+        assert_eq!(write(id).await.status(), StatusCode::OK);
+        let invalid = crate::policy::ClientPolicy {
+            model_groups: vec![999999],
+            ..Default::default()
+        };
+        let response = set_policy(State(state.clone()), Path(id), Json(invalid)).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        sqlx::query("CREATE TRIGGER reject_policy BEFORE UPDATE ON client_key_policies BEGIN SELECT RAISE(FAIL, 'private detail'); END")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let response = write(id).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&body).contains("private detail"));
+        assert!(store.begin_delete_client_key(id).await.unwrap());
+        assert_eq!(write(id).await.status(), StatusCode::NOT_FOUND);
+        assert!(store.finish_delete_client_key(id).await.unwrap());
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM client_key_policies")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
+
+    #[tokio::test]
+    async fn policy_read_failure_is_not_a_missing_key_or_invalid_policy() {
+        let (_dir, state) = fixture().await;
+        sqlx::query("ALTER TABLE client_keys RENAME TO unavailable")
+            .execute(&state.store.pool)
+            .await
+            .unwrap();
+        let response = set_policy(State(state), Path(1), Json(Default::default())).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&body).contains("client_keys"));
+    }
+
+    #[tokio::test]
+    async fn lost_key_replacement_conflicts_and_rolls_back_the_whole_save() {
+        let (_dir, state) = fixture().await;
+        let store = &state.store;
+        let id = provider(&state).await;
+        let first = store.provider_keys(id).await.unwrap()[0].id;
+        let second = store
+            .add_provider_key(id, "second", None, None, &state.keys)
+            .await
+            .unwrap();
+        // Simulate losing the second row after the bulk read, not before validation.
+        sqlx::query(&format!(
+            "CREATE TRIGGER lose_key AFTER UPDATE OF nonce ON provider_keys WHEN OLD.id = {first}
+             BEGIN DELETE FROM provider_keys WHERE id = {second}; END"
+        ))
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        let mut body = edit();
+        body["key_replacements"] = json!([
+            {"key_id":first, "secret":"new-first"}, {"key_id":second, "secret":"new-second"}
+        ]);
+        let response = save(&state, id, body.clone()).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let before = store.provider(id).await.unwrap();
+        assert_eq!(before.name, "original");
+        assert_eq!(before.endpoint, "https://original.test");
+        assert_eq!(
+            store.provider_endpoints(id).await.unwrap()[0].endpoint,
+            before.endpoint
+        );
+        assert_eq!(before.models, ["original"]);
+        assert_eq!(before.key_count, 2);
+        let original = store
+            .upstream_key_by_id(id, first, &state.keys)
+            .await
+            .unwrap();
+        assert_eq!(original, "first");
+        sqlx::query("DROP TRIGGER lose_key")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(save(&state, id, body).await.status(), StatusCode::OK);
+        let replaced = store
+            .upstream_key_by_id(id, second, &state.keys)
+            .await
+            .unwrap();
+        assert_eq!(replaced, "new-second");
+    }
+}
+
+#[cfg(test)]
 mod mutation_domain_tests {
     use super::mutation_domains;
     use axum::http::Method;
@@ -5870,6 +6504,7 @@ mod mutation_domain_tests {
             "/providers/test",
             "/providers/7/test",
             "/providers/7/probe",
+            "/providers/7/context-probe",
             "/providers/7/fingerprint",
             "/routes/7/test",
             "/keys/7/copy",
@@ -5880,6 +6515,7 @@ mod mutation_domain_tests {
         }
         for path in [
             "/models/metadata/sync",
+            "/providers/7/context-probe",
             "/proxy-pools/7/subscriptions/8/refresh",
         ] {
             assert_eq!(mutation_domains(path, &Method::DELETE), None, "{path}");

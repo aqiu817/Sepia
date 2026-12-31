@@ -16,7 +16,7 @@ import {
   type ApiSettings,
 } from './api.ts'
 import type { ChannelGroup, Plugin, Provider, RequestRecord, RouteRule, Settings } from './workspace.tsx'
-import { defaultSettings, showingSharedTheme, type SharedTheme } from './settings.ts'
+import { BUILTIN_UPDATE_MIRRORS, defaultSettings, showingSharedTheme, type SharedTheme } from './settings.ts'
 
 export const workspaceDomains = [
   'providers',
@@ -78,8 +78,10 @@ export function mergeServerSettings(
     providerMonitorFailureThreshold: String(server.provider_monitor_failure_threshold ?? defaultSettings.providerMonitorFailureThreshold),
     providerMonitorRecoveryThreshold: String(server.provider_monitor_recovery_threshold ?? defaultSettings.providerMonitorRecoveryThreshold),
     providerMonitorExemptStatusCodes: (server.provider_monitor_exempt_status_codes ?? []).join(', '),
+    updateMirrors: (server.update_mirrors ?? BUILTIN_UPDATE_MIRRORS).join('\n'),
     logBodies: server.log_bodies ?? defaultSettings.logBodies,
     bodyRetentionDays: String(server.body_retention_days ?? defaultSettings.bodyRetentionDays),
+    statsRetentionDays: String(server.stats_retention_days ?? defaultSettings.statsRetentionDays),
     normalizePrefixes: server.model_normalize_router_prefixes ?? defaultSettings.normalizePrefixes,
     normalizeSuffixes: server.model_normalize_functional_suffixes ?? defaultSettings.normalizeSuffixes,
     normalizeMappings: server.model_normalize_explicit_mappings ?? defaultSettings.normalizeMappings,

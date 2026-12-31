@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Default)]
 pub struct ResponseContext {
+    /// Gateway admission time, never sourced from the client request.
+    pub created_at: Option<i64>,
     pub previous_response_id: Option<String>,
     pub conversation: Option<String>,
     pub background: bool,
@@ -346,6 +348,7 @@ pub fn decode_request_with_context(value: Value) -> Result<(ChatRequest, Respons
     Ok((
         request,
         ResponseContext {
+            created_at: None,
             previous_response_id,
             conversation,
             background,
@@ -413,10 +416,25 @@ pub fn output_items(response: &ChatResponse) -> Vec<Value> {
     output
 }
 
+fn creation_time(context: Option<&ResponseContext>) -> i64 {
+    context
+        .and_then(|context| context.created_at)
+        .unwrap_or_else(|| chrono::Utc::now().timestamp())
+}
+
 pub fn response_object(
     response: &ChatResponse,
     context: Option<&ResponseContext>,
     in_progress: bool,
+) -> Value {
+    response_object_at(response, context, in_progress, creation_time(context))
+}
+
+fn response_object_at(
+    response: &ChatResponse,
+    context: Option<&ResponseContext>,
+    in_progress: bool,
+    created_at: i64,
 ) -> Value {
     let reason = response.finish_reason;
     let status = if in_progress {
@@ -428,12 +446,14 @@ pub fn response_object(
             FinishReason::Other => "failed",
         }
     };
+    let completed_at =
+        (status == "completed").then(|| chrono::Utc::now().timestamp().max(created_at));
     let original = context
         .and_then(|context| context.original.as_object())
         .cloned()
         .unwrap_or_default();
     json!({
-        "id":format!("resp_{}",response.id),"object":"response","created_at":original.get("created_at").cloned().unwrap_or(json!(0)),"completed_at":if in_progress { Value::Null } else { json!(0) },"status":status,
+        "id":format!("resp_{}",response.id),"object":"response","created_at":created_at,"completed_at":completed_at,"status":status,
         "error":if reason == FinishReason::Other && !in_progress { json!({"code":"server_error","message":"Upstream response failed"}) } else { Value::Null },
         "incomplete_details":if matches!(reason, FinishReason::Length | FinishReason::ContentFilter) && !in_progress { json!({"reason": response.native_incomplete_reason.as_deref().unwrap_or(if reason == FinishReason::Length { "max_output_tokens" } else { "content_filter" })}) } else { Value::Null },
         "instructions":context.and_then(|context| context.instructions.as_ref()).map(|value| json!(value)).unwrap_or(Value::Null),"max_output_tokens":original.get("max_output_tokens").cloned().unwrap_or(Value::Null),"max_tool_calls":original.get("max_tool_calls").cloned().unwrap_or(Value::Null),
@@ -463,6 +483,7 @@ struct Call {
 
 pub struct StreamEncoder {
     id: String,
+    created_at: i64,
     model: String,
     text: String,
     reasoning: Option<(usize, String)>,
@@ -502,6 +523,7 @@ impl StreamEncoder {
     ) -> Self {
         Self {
             id,
+            created_at: creation_time(context.as_ref()),
             model,
             text: String::new(),
             reasoning: None,
@@ -562,7 +584,7 @@ impl StreamEncoder {
         response.cached_tokens = self.cached_tokens;
         response.cache_write_tokens = self.cache_write_tokens;
         response.reasoning_tokens = self.reasoning_tokens;
-        response_object(&response, context, in_progress)
+        response_object_at(&response, context, in_progress, self.created_at)
     }
     fn content(&self) -> Vec<ContentBlock> {
         let mut content = BTreeMap::new();
@@ -673,18 +695,7 @@ impl StreamEncoder {
             output.push_str(&self.frame("response.output_item.done", json!({"output_index":call.output_index,"item":{"id":format!("fc_{}_{}",self.id,call.output_index),"type":"function_call","status":"completed","call_id":call.id,"name":call.name,"arguments":call.arguments}})));
         }
         self.finished = true;
-        let mut response = ChatResponse::from_content(
-            self.id.clone(),
-            self.model.clone(),
-            self.content(),
-            reason,
-            self.input_tokens,
-            self.output_tokens,
-        );
-        response.cached_tokens = self.cached_tokens;
-        response.cache_write_tokens = self.cache_write_tokens;
-        response.reasoning_tokens = self.reasoning_tokens;
-        let response = response_object(&response, self.context.as_ref(), false);
+        let response = self.response(reason, false, self.context.as_ref());
         let event = match reason {
             FinishReason::Stop | FinishReason::ToolUse => "response.completed",
             FinishReason::Length | FinishReason::ContentFilter => "response.incomplete",

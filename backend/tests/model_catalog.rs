@@ -1,4 +1,6 @@
-use sepia_gateway::{NewProvider, NewRoute, ProviderProtocol, Store, server::AppState};
+use sepia_gateway::{
+    NewProvider, NewRoute, ProviderProtocol, Store, UpsertClientKey, server::AppState,
+};
 use serde_json::{Value, json};
 
 #[tokio::test]
@@ -248,6 +250,162 @@ async fn catalog_aggregates_channels_prices_scopes_and_routes() {
         .await
         .unwrap();
     assert_eq!(anonymous.status(), 401);
+}
+
+#[tokio::test]
+async fn catalog_channels_carry_all_time_served_provider_tokens() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("token-catalog.db");
+    let store = Store::connect(&path).await.unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    let keys = state.keys.clone();
+    let alpha = store
+        .create_provider(
+            NewProvider {
+                name: "alpha".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: "http://alpha.example/v1".into(),
+                models: vec!["gpt-x".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "alpha-key",
+            &[],
+            &keys,
+        )
+        .await
+        .unwrap();
+    store
+        .create_provider(
+            NewProvider {
+                name: "beta".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: "http://beta.example/v1".into(),
+                models: vec!["gpt-x".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "beta-key",
+            &[],
+            &keys,
+        )
+        .await
+        .unwrap();
+    let key = store
+        .create_client_key(UpsertClientKey {
+            name: "tokens".into(),
+            models: vec!["*".into()],
+            token_limit: 0,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap();
+    // Two requests served by alpha, written through a second pool like the
+    // rollup tests: the successful one contributes its input + output tokens;
+    // the cancelled one stays out even though its serving attempt succeeded
+    // (the dimension counts successful REQUESTS, not attempts).
+    let pool = sqlx::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        path.display().to_string().replace('\\', "/")
+    ))
+    .await
+    .unwrap();
+    let now = chrono::Utc::now().to_rfc3339();
+    for (id, status, input, output) in [
+        ("served-success", "success", 120, 80),
+        ("served-cancelled", "cancelled", 500, 500),
+    ] {
+        sqlx::query(
+            "INSERT INTO requests (id, client_key_id, protocol, model, status, input_tokens, output_tokens, cost_micros, latency_ms, created_at, route, priced) VALUES (?, ?, 'openai', 'gpt-x', ?, ?, ?, 7, 30, ?, 'smart-x', 1)",
+        )
+        .bind(id)
+        .bind(key.id)
+        .bind(status)
+        .bind(input)
+        .bind(output)
+        .bind(&now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO attempts (request_id, provider_id, model, status, latency_ms, created_at) VALUES (?, ?, 'gpt-x', 'success', 30, ?)",
+        )
+        .bind(id)
+        .bind(alpha.id)
+        .bind(&now)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let address = {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(
+            axum::serve(
+                listener,
+                sepia_gateway::server::app(state.clone())
+                    .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .into_future(),
+        );
+        address
+    };
+    let client = reqwest::Client::new();
+    let url = |path: &str| format!("http://{address}{path}");
+    client
+        .post(url("/api/v1/auth/bootstrap"))
+        .json(&json!({"username":"admin","password":"correct horse","token":state.bootstrap_token}))
+        .send()
+        .await
+        .unwrap();
+    let login = client
+        .post(url("/api/v1/auth/login"))
+        .json(&json!({"username":"admin","password":"correct horse"}))
+        .send()
+        .await
+        .unwrap();
+    let cookie = login
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let catalog: Value = client
+        .get(url("/api/v1/models/catalog"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let channels = catalog["models"][0]["channels"].as_array().unwrap();
+    assert_eq!(channels.len(), 2);
+    let alpha_channel = channels
+        .iter()
+        .find(|channel| channel["provider"] == "alpha")
+        .unwrap();
+    let beta_channel = channels
+        .iter()
+        .find(|channel| channel["provider"] == "beta")
+        .unwrap();
+    // 120 input + 80 output of the successful request; the cancelled
+    // request's 500 + 500 never counts.
+    assert_eq!(alpha_channel["tokens"], 200, "{catalog}");
+    // A provider without served requests carries an explicit zero.
+    assert_eq!(beta_channel["tokens"], 0, "{catalog}");
 }
 
 #[tokio::test]

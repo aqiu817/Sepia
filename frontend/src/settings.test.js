@@ -277,6 +277,7 @@ test('settings save sends only the server fields intentionally changed', () => {
   assert.deepEqual(workspacePatch, { workspace_name: 'Renamed' })
   assert.equal('log_bodies' in workspacePatch, false)
   assert.equal('body_retention_days' in workspacePatch, false)
+  assert.equal('stats_retention_days' in workspacePatch, false)
   assert.equal('model_normalize_router_prefixes' in workspacePatch, false)
   assert.equal('proxy_pool_enabled' in workspacePatch, false)
 
@@ -284,6 +285,7 @@ test('settings save sends only the server fields intentionally changed', () => {
     ...renamed,
     retries: '5',
     bodyRetentionDays: '14',
+    statsRetentionDays: '90',
     normalizePrefixes: ['router-'],
     proxyPoolEnabled: true,
     requireTotpForKeyCopy: false,
@@ -293,9 +295,22 @@ test('settings save sends only the server fields intentionally changed', () => {
     workspace_name: 'Renamed',
     max_attempts: 5,
     body_retention_days: 14,
+    stats_retention_days: 90,
     model_normalize_router_prefixes: ['router-'],
     proxy_pool_enabled: true,
     require_totp_for_key_copy: false,
   })
   assert.equal('mcp_server_enabled' in patch, false)
+})
+
+test('the two retentions serialize independently as JSON integers', () => {
+  const baseline = { ...defaultSettings }
+  const edited = { ...baseline, bodyRetentionDays: '7', statsRetentionDays: '30' }
+  assert.deepEqual(changedServerSettings(edited, baseline), {
+    body_retention_days: 7,
+    stats_retention_days: 30,
+  })
+  // 0 keeps forever and is still sent: it is an intentional choice.
+  const forever = { ...edited, statsRetentionDays: '0' }
+  assert.deepEqual(changedServerSettings(forever, edited), { stats_retention_days: 0 })
 })

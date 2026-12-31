@@ -2,10 +2,13 @@
 //! key itself and sees that key's own usage — no console account, no other
 //! page. `GET /api/v1/auth/key` carries the key as a Bearer credential like
 //! an inference call and is public (no session), next to the sign-in
-//! endpoints. The key is judged by the inference rules: an unknown, a
-//! disabled and an expired key are one indistinguishable rejection, and the
-//! key's IP whitelist applies. A valid key used from an address outside its
-//! whitelist joins that rejection: no answer says whether a key exists.
+//! endpoints; the panel's recent-requests and usage-trend reads
+//! (`GET /api/v1/auth/key/requests`, `GET /api/v1/auth/key/series`) pass the
+//! same gate and only ever answer the key's own rows. The key is judged by
+//! the inference rules: an unknown, a disabled and an expired key are one
+//! indistinguishable rejection, and the key's IP whitelist applies. A valid
+//! key used from an address outside its whitelist joins that rejection: no
+//! answer says whether a key exists.
 //!
 //! Rejections are counted per client address. Once an address has collected
 //! `key_login_max_failed` of them (default 5) inside `FAILURE_WINDOW`,
@@ -192,18 +195,57 @@ enum Rejection {
 const INVALID_KEY: Rejection =
     Rejection::Key(StatusCode::UNAUTHORIZED, "invalid_key", "invalid API key");
 
-/// `client` is the client address as an inference call resolves it (the
-/// forwarded address behind a trusted proxy): the whitelist judges the same
-/// address the key would use for a request.
-async fn load_panel(
+impl Rejection {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Key(status, code, message) => crate::admin::coded_error(status, code, message),
+            Self::Unavailable(message) => {
+                eprintln!("key login unavailable: {message}");
+                crate::server::error(StatusCode::INTERNAL_SERVER_ERROR, "key login unavailable")
+            }
+        }
+    }
+}
+
+/// The shared gate of every key-panel read. The client address is resolved
+/// as an inference call resolves it (the forwarded address behind a trusted
+/// proxy): the whitelist judges the same address the key would use for a
+/// request. The address's attempts are admitted under the administrator's
+/// limit, and the Bearer key is judged by the inference rules. The returned
+/// reservation settles the attempt when dropped: a read that ends without a
+/// rejection gives its place back.
+async fn panel_key(
     state: &AppState,
-    token: &str,
-    client: IpAddr,
-) -> Result<serde_json::Value, Rejection> {
+    headers: &HeaderMap,
+    peer: SocketAddr,
+) -> Result<(KeyLoginReservation, crate::ClientKey), Rejection> {
+    let ip = crate::client_ip::client_ip(headers, peer.ip(), state.trusted_proxy);
+    let limit = match state.store.key_login_max_failed().await {
+        Ok(limit) => limit,
+        Err(message) => {
+            eprintln!("key login limit unavailable: {message}");
+            crate::settings::KEY_LOGIN_MAX_FAILED_DEFAULT
+        }
+    };
+    let limiter = state.key_login_limiter.clone();
+    let Some(mut attempt) = limiter.admit(ip, limit, Instant::now()) else {
+        return Err(Rejection::Key(
+            StatusCode::TOO_MANY_REQUESTS,
+            "key_login_blocked",
+            "too many key login attempts",
+        ));
+    };
+    // A request without a key did not try to sign in.
+    let Some(token) = bearer_token(headers) else {
+        return Err(INVALID_KEY);
+    };
     // Unknown, disabled and expired keys answer alike, exactly like inference.
     let key = match state.store.authenticate_client(token).await {
         Ok(Some(key)) => key,
-        Ok(None) => return Err(INVALID_KEY),
+        Ok(None) => {
+            attempt.retain_failure();
+            return Err(INVALID_KEY);
+        }
         Err(message) => return Err(Rejection::Unavailable(message)),
     };
     let policy = match state.store.client_policy(key.id).await {
@@ -212,19 +254,17 @@ async fn load_panel(
     };
     // A valid key from an address outside its whitelist answers the same way:
     // the response must not say that the key exists.
-    if !crate::Store::ip_allowed(&policy, client) {
+    if !crate::Store::ip_allowed(&policy, ip) {
+        attempt.retain_failure();
         return Err(INVALID_KEY);
     }
-    let usage = state
-        .store
-        .key_panel_usage(key.id)
-        .await
-        .map_err(Rejection::Unavailable)?;
-    let quota = state
-        .store
-        .key_panel_quota(key.id)
-        .await
-        .map_err(Rejection::Unavailable)?;
+    Ok((attempt, key))
+}
+
+/// The panel's own limits, all-time usage and quota counters.
+async fn load_panel(state: &AppState, key: &crate::ClientKey) -> Result<serde_json::Value, String> {
+    let usage = state.store.key_panel_usage(key.id).await?;
+    let quota = state.store.key_panel_quota(key.id).await?;
     Ok(json!({
         "key": {
             "id": key.id,
@@ -248,41 +288,103 @@ pub async fn key_panel(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    let ip = crate::client_ip::client_ip(&headers, peer.ip(), state.trusted_proxy);
-    let limit = match state.store.key_login_max_failed().await {
-        Ok(limit) => limit,
-        Err(message) => {
-            eprintln!("key login limit unavailable: {message}");
-            crate::settings::KEY_LOGIN_MAX_FAILED_DEFAULT
-        }
+    let (_attempt, key) = match panel_key(&state, &headers, peer).await {
+        Ok(admitted) => admitted,
+        Err(rejection) => return rejection.into_response(),
     };
-    let limiter = state.key_login_limiter.clone();
-    let Some(mut attempt) = limiter.admit(ip, limit, Instant::now()) else {
-        return crate::admin::coded_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "key_login_blocked",
-            "too many key login attempts",
-        );
-    };
-    // A request without a key did not try to sign in.
-    let Some(token) = bearer_token(&headers) else {
-        return crate::admin::coded_error(
-            StatusCode::UNAUTHORIZED,
-            "invalid_key",
-            "invalid API key",
-        );
-    };
-    match load_panel(&state, token, ip).await {
+    match load_panel(&state, &key).await {
         Ok(panel) => Json(panel).into_response(),
-        Err(Rejection::Key(status, code, message)) => {
-            attempt.retain_failure();
-            crate::admin::coded_error(status, code, message)
-        }
-        Err(Rejection::Unavailable(message)) => {
-            eprintln!("key login unavailable: {message}");
-            crate::server::error(StatusCode::INTERNAL_SERVER_ERROR, "key login unavailable")
-        }
+        Err(message) => Rejection::Unavailable(message).into_response(),
     }
+}
+
+/// The recent-requests page the panel reads by default, and the most the
+/// endpoint answers at once.
+const RECENT_REQUESTS_DEFAULT: i64 = 20;
+const RECENT_REQUESTS_MAX: i64 = 50;
+
+/// `GET /api/v1/auth/key/requests?limit=`: the key's own recent requests,
+/// newest first — a restricted projection (time, model, status, latency,
+/// tokens, cost) that never carries upstream or client details. An
+/// out-of-range integer limit is clamped; a limit that is no integer is a
+/// bad request, judged before the key so it counts against no address.
+pub async fn key_requests(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let limit = match query.get("limit") {
+        None => RECENT_REQUESTS_DEFAULT,
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(limit) => limit.clamp(1, RECENT_REQUESTS_MAX),
+            Err(_) => {
+                return crate::server::error(StatusCode::BAD_REQUEST, "limit must be an integer");
+            }
+        },
+    };
+    let (_attempt, key) = match panel_key(&state, &headers, peer).await {
+        Ok(admitted) => admitted,
+        Err(rejection) => return rejection.into_response(),
+    };
+    match state.store.key_recent_requests(key.id, limit).await {
+        Ok(requests) => Json(json!({ "requests": requests })).into_response(),
+        Err(message) => Rejection::Unavailable(message).into_response(),
+    }
+}
+
+/// The trend windows the panel offers; every other period is a bad request.
+const SERIES_PERIODS: [&str; 3] = ["24 hours", "7 days", "30 days"];
+
+/// `GET /api/v1/auth/key/series?period=`: the key's own usage buckets over
+/// one of the panel's windows. The store's key grouping carries the key's
+/// name and id beside every bucket; both are stripped — the panel already
+/// knows whose data it reads.
+pub async fn key_series(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let period = query
+        .get("period")
+        .map(String::as_str)
+        .unwrap_or("24 hours");
+    if !SERIES_PERIODS.contains(&period) {
+        return crate::server::error(
+            StatusCode::BAD_REQUEST,
+            "period must be 24 hours, 7 days or 30 days",
+        );
+    }
+    let (_attempt, key) = match panel_key(&state, &headers, peer).await {
+        Ok(admitted) => admitted,
+        Err(rejection) => return rejection.into_response(),
+    };
+    let full = match state
+        .store
+        .usage_series(period, "key", None, None, Some(key.id))
+        .await
+    {
+        Ok(full) => full,
+        Err(message) => return Rejection::Unavailable(message).into_response(),
+    };
+    let series = full["series"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|row| {
+                    json!({
+                        "time": row["time"],
+                        "requests": row["requests"],
+                        "input_tokens": row["input_tokens"],
+                        "output_tokens": row["output_tokens"],
+                        "cost_micros": row["cost_micros"],
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Json(json!({ "period": period, "window": full["window"], "series": series })).into_response()
 }
 
 #[cfg(test)]

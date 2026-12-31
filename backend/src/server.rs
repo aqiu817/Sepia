@@ -70,6 +70,11 @@ pub struct AppState {
     /// Progress, phases and last failure of the in-app update, which runs
     /// off its apply request.
     pub self_update: crate::self_update::UpdateJobs,
+    /// The cached release lookup behind the console's topbar update hint.
+    pub update_hint: crate::self_update::UpdateHints,
+    /// Speed ranking of the update archive's download routes (accelerators
+    /// and GitHub), reused across retries and consecutive updates.
+    pub update_routes: crate::self_update::MirrorRoutes,
     /// The remote uploads of backups created while this process runs; they
     /// continue after the create request has answered.
     pub backup_jobs: crate::backup::BackupJobs,
@@ -89,6 +94,9 @@ pub struct AppState {
     /// The clear-request-history job started in this process; the console
     /// follows the deleted row count while the clear runs off the request.
     pub request_clear_jobs: crate::request_clear::RequestClearJobs,
+    /// The context probe job started in this process; the console follows
+    /// its probe ladder while the job runs off the probe request.
+    pub context_probe_jobs: crate::context_probe::ContextProbeJobs,
     /// The plugin installation started last in this process; the console
     /// follows its phases while the WASM is validated, migrated, stored and
     /// reloaded off the install request.
@@ -177,12 +185,15 @@ impl AppState {
             live: crate::live::LiveRequests::new(),
             response_tasks: Default::default(),
             self_update: Default::default(),
+            update_hint: Default::default(),
+            update_routes: Default::default(),
             backup_jobs: Default::default(),
             model_sync_jobs: Default::default(),
             metadata_sync_jobs: Default::default(),
             proxy_refresh_jobs: Default::default(),
             site_sync_jobs: Default::default(),
             request_clear_jobs: Default::default(),
+            context_probe_jobs: Default::default(),
             plugin_install_jobs: Default::default(),
             backup_import_jobs: Default::default(),
         }
@@ -620,6 +631,7 @@ async fn gemini(
 pub struct ResponseLifecycle {
     pub client_key: i64,
     pub id: String,
+    pub created_at: i64,
     pub input_items: Vec<Value>,
     pub(crate) drain: Option<DrainWatch>,
 }
@@ -832,6 +844,7 @@ pub async fn relay(
         InboundProtocol::OpenAIResponses => crate::responses::decode_request_with_context(body)
             .map(|(request, mut context)| {
                 if let Some(lifecycle) = &response_state {
+                    context.created_at = Some(lifecycle.created_at);
                     context.input_items.clone_from(&lifecycle.input_items);
                 }
                 response_context = Some(context);
@@ -1169,6 +1182,7 @@ pub async fn relay(
                                             provider_id: Some(provider.id),
                                             provider_key_id: None,
                                             model,
+                                            protocol: Some(protocol.as_str()),
                                             status: "failed",
                                             error: Some(&format!(
                                                 "no eligible provider key ({endpoint})"
@@ -1285,6 +1299,7 @@ pub async fn relay(
                                         provider_id: Some(provider.id),
                                         provider_key_id: Some(key_id),
                                         model,
+                                        protocol: Some(protocol.as_str()),
                                         status: "failed",
                                         error: Some(&format!(
                                             "encode failed ({endpoint}): {message}"
@@ -1332,6 +1347,7 @@ pub async fn relay(
                                         provider_id: Some(provider.id),
                                         provider_key_id: Some(key_id),
                                         model,
+                                        protocol: Some(protocol.as_str()),
                                         status: "failed",
                                         error: Some(&format!(
                                             "upstream rewrite failed ({endpoint}): {message}"
@@ -1390,6 +1406,7 @@ pub async fn relay(
                             provider_id: Some(provider.id),
                             provider_key_id: Some(key_id),
                             model,
+                            protocol: Some(protocol.as_str()),
                             status: "cancelled",
                             error: None,
                             input_tokens: 0,
@@ -1520,6 +1537,7 @@ pub async fn relay(
                                         provider_id: Some(provider.id),
                                         provider_key_id: Some(key_id),
                                         model,
+                                        protocol: Some(protocol.as_str()),
                                         status: "retry",
                                         error: Some(&format!("{} ({endpoint})", error.message)),
                                         input_tokens: 0,
@@ -1599,6 +1617,7 @@ pub async fn relay(
                                     provider_id: Some(provider.id),
                                     provider_key_id: Some(key_id),
                                     model,
+                                    protocol: Some(protocol.as_str()),
                                     status: if retry
                                         || rejected
                                         || !last_leg
@@ -1714,6 +1733,7 @@ pub async fn relay(
                                             provider_id: Some(provider.id),
                                             provider_key_id: Some(key_id),
                                             model,
+                                            protocol: Some(protocol.as_str()),
                                             status: if retry { "retry" } else { "failed" },
                                             error: Some(&format!("{message} ({endpoint})")),
                                             input_tokens: 0,
@@ -1744,6 +1764,7 @@ pub async fn relay(
                                     provider_id: Some(provider.id),
                                     provider_key_id: Some(key_id),
                                     model,
+                                    protocol: Some(protocol.as_str()),
                                     status: "streaming",
                                     error: None,
                                     input_tokens: 0,
@@ -1783,6 +1804,7 @@ pub async fn relay(
                                     provider_id: provider.id,
                                     provider_key_id: key_id,
                                     model: model.clone(),
+                                    protocol: *protocol,
                                     pricing,
                                     guard,
                                     started: attempt_started,
@@ -1847,6 +1869,7 @@ pub async fn relay(
                                         provider_id: Some(provider.id),
                                         provider_key_id: Some(key_id),
                                         model,
+                                        protocol: Some(protocol.as_str()),
                                         status: "retry",
                                         error: Some(&format!("{message} ({endpoint})")),
                                         input_tokens: 0,
@@ -1919,6 +1942,7 @@ pub async fn relay(
                                         provider_id: Some(provider.id),
                                         provider_key_id: Some(key_id),
                                         model,
+                                        protocol: Some(protocol.as_str()),
                                         status: if retry { "retry" } else { "failed" },
                                         error: Some(&format!(
                                             "invalid upstream response ({endpoint}): {message}"
@@ -1987,6 +2011,7 @@ pub async fn relay(
                                     provider_id: Some(provider.id),
                                     provider_key_id: Some(key_id),
                                     model,
+                                    protocol: Some(protocol.as_str()),
                                     status: "retry",
                                     error: Some(&format!(
                                         "upstream returned only reasoning, no text or tool calls ({endpoint})"
@@ -2077,6 +2102,7 @@ pub async fn relay(
                                 provider_id: Some(provider.id),
                                 provider_key_id: Some(key_id),
                                 model,
+                                protocol: Some(protocol.as_str()),
                                 status,
                                 error: if status == "success" {
                                     None
@@ -2191,6 +2217,7 @@ pub async fn relay(
                 provider_id: None,
                 provider_key_id: None,
                 model: &request.model,
+                protocol: None,
                 status: "failed",
                 error: Some(&message),
                 input_tokens: 0,

@@ -29,17 +29,11 @@ import { OriginSiteBadge, RequestRunToggle, StatusBadge, ThinkingBadge } from '.
 import { requestEntries, type RequestGroup } from '../request-groups'
 import { ModelAvatar, getModelBrand, resolveBrandColor } from '../model-brand'
 import { displayPrefs, formatChinaCount, formatRmb } from '../display-format.ts'
+import { endpointMeta } from '../request-protocol'
 
 // Octopus-style log card: brand avatar + requested model → endpoint → channel
 // chain, then a compact colored metric grid (ported from Octopus LogCard).
 // Only recorded values are shown — no invented telemetry.
-
-const endpointMeta: Record<string, { label: 'logEndpointChatFull' | 'logEndpointMessages' | 'logEndpointResponses' | 'logEndpointGemini'; color: string }> = {
-  openai: { label: 'logEndpointChatFull', color: '#10a37f' },
-  'openai-responses': { label: 'logEndpointResponses', color: '#0ea5e9' },
-  anthropic: { label: 'logEndpointMessages', color: '#d7765a' },
-  gemini: { label: 'logEndpointGemini', color: '#4285f4' },
-}
 
 function formatCost(cost: string): string {
   const value = Number(cost.replace('$', ''))
@@ -94,6 +88,9 @@ export function RequestLogCards({
         const brand = getModelBrand(row.requestedModel)
         const brandColor = resolveBrandColor(brand.color, isDark)
         const endpoint = endpointMeta[row.protocol] || endpointMeta.openai
+        // The protocol that actually served the request (issue #537); older
+        // rows and requests no attempt served carry none.
+        const served = row.servedProtocol ? endpointMeta[row.servedProtocol] : undefined
         const failed = statusMeta(row.status).tone === 'danger'
         // The gateway normalizes every protocol so `inputTokens` already
         // includes cache reads and writes — see request-tokens.ts.
@@ -172,6 +169,11 @@ export function RequestLogCards({
                       {row.provider}
                     </span>
                   </>
+                )}
+                {served && row.provider && row.provider !== '—' && (
+                  <span className="log-badge" style={{ background: `${served.color}1f`, color: served.color }} title={t('servedProtocolHint')}>
+                    {t(served.label)}
+                  </span>
                 )}
                 {row.model !== row.requestedModel && row.model !== 'unknown' && (
                   <span className="log-card-resolved mono" title={row.model}>{row.model}</span>

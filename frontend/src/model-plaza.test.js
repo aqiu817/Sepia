@@ -55,6 +55,15 @@ test('mapCatalog converts snake_case records including metadata', () => {
   assert.equal(models[2].metadata, null)
 })
 
+test('mapCatalog maps the provider-wide served token total with a zero default', () => {
+  const models = mapCatalog([
+    { model: 'gpt-x', base_model: 'gpt-x', metadata: null, channels: [channel({ tokens: 123_456 }), channel({ provider_id: 2, provider: 'beta' })] },
+  ])
+  assert.equal(models[0].channels[0].tokens, 123_456)
+  // Older gateways omit the field; the console shows an explicit zero.
+  assert.equal(models[0].channels[1].tokens, 0)
+})
+
 test('mapCatalog normalizes owning-route strategies for plaza chips', () => {
   const models = mapCatalog([catalog[0]])
   // Fixture routes omit strategy (legacy wire shape) → default strategy.

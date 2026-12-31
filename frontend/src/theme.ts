@@ -27,6 +27,11 @@ export function legacyThemePreference(theme: string): { themeSkin: ThemeSkin; th
 // The Octopus skin is a theme family of its own: two fixed Scandi palettes
 // (warm paper light / warm brown dark) with a mint primary, independent of the
 // Sepia accent picker. Everything else keeps the original Sepia behavior.
+// Octopus keeps the original's TWO accent roles apart (Issue #29): the mint
+// primary drives actions, while selection states and auxiliary emphasis use
+// the original blue (`--accent: oklch(0.65 0.06 230)` light /
+// `oklch(0.62 0.06 230)` dark in Octopus globals.css). `select` carries that
+// role; under the Sepia skin it is the picked accent, so nothing changes there.
 
 const darkAccents: Record<string, [string, string]> = {
   Sage: ['#c4eaaa', '#1a2a1a'],
@@ -44,10 +49,11 @@ const lightAccents: Record<string, [string, string]> = {
 export function themeTokens(mode: ThemeMode, accent: string, skin: ThemeSkin = 'sepia') {
   if (skin === 'octopus') {
     const [accentColor, accentText] = mode === 'light' ? ['#599576', '#f9f8f5'] : ['#6ba887', '#151107']
-    return { accent: accentColor, accentText, connection: accentColor, focus: accentColor }
+    const select = mode === 'light' ? '#6996ad' : '#608da4'
+    return { accent: accentColor, accentText, connection: accentColor, focus: accentColor, select }
   }
   const [accentColor, accentText] = (mode === 'light' ? lightAccents : darkAccents)[accent] || (mode === 'light' ? lightAccents : darkAccents).Sage
-  return { accent: accentColor, accentText, connection: accentColor, focus: accentColor }
+  return { accent: accentColor, accentText, connection: accentColor, focus: accentColor, select: accentColor }
 }
 
 export function applyTheme(
@@ -65,6 +71,7 @@ export function applyTheme(
   root.style.setProperty('--accent-text', tokens.accentText)
   root.style.setProperty('--focus', tokens.focus)
   root.style.setProperty('--connection', tokens.connection)
+  root.style.setProperty('--select', tokens.select)
   root.classList.toggle('reduce-motion', settings.reducedMotion)
   root.classList.toggle('compact-tables', settings.compact)
   root.lang = settings.language === '简体中文' ? 'zh-CN' : settings.language === '日本語' ? 'ja' : 'en'

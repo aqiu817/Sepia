@@ -159,6 +159,9 @@ export type RequestRecord = {
   cacheWriteTokens: number
   reasoningTokens: number
   protocol: string
+  /** Wire id of the upstream protocol leg that actually served the request;
+   *  null when no attempt succeeded or the row predates the record. */
+  servedProtocol: string | null
   hasBody: boolean
   errors: string[]
 }
@@ -168,6 +171,9 @@ export type AttemptRecord = {
   providerId: number | null
   providerKeyId: number | null
   model: string
+  /** Wire id of the upstream protocol leg this attempt used; null on rows
+   *  recorded before the gateway stored it. */
+  protocol: string | null
   status: string
   error: string | null
   inputTokens: number
@@ -187,7 +193,10 @@ export type Settings = {
   allowLan: boolean
   requestLogging: boolean
   logBodies: boolean
+  /** Days the request details (records, attempts, bodies) are kept; 0 keeps them forever. Hourly statistics are kept separately. */
   bodyRetentionDays: string
+  /** Days the hourly usage statistics are kept; 0 keeps them forever. */
+  statsRetentionDays: string
   retries: string
   connectTimeout: string
   firstByteTimeout: string
@@ -226,6 +235,7 @@ export type Settings = {
   /** Failed sign-in attempts with a client key one client address may make within 10 minutes before it is refused. */
   keyLoginMaxFailed: string
   singBoxPath: string
+  updateMirrors: string
   /** An administrator's choice to show one theme in every console of this gateway instead of each browser's own. */
   sharedThemeEnabled: boolean
   /** Navigation style and width of the shared theme; this browser keeps its own while no theme is shared. */

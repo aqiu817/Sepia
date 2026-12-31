@@ -12,7 +12,14 @@ export type ReplicaLink = {
   sync_count: number
   backfill_count: number
   backfill_through: string | null
+  /** When the primary last answered this replica, the build it announced and the gateway's verdict on that contact. */
+  last_contact_at: string | null
+  primary_version: string | null
+  contact_state?: SiteContactState
 }
+
+/** Whether a site saw the other side answer recently enough (the gateway judges the window). */
+export type SiteContactState = 'never' | 'online' | 'offline'
 
 export type SitePairing = {
   id: number
@@ -20,6 +27,28 @@ export type SitePairing = {
   created_at: string
   last_seen_at: string | null
   last_ip: string | null
+  /** What the replica last reported: its build and the configuration version it applied. */
+  replica_version: string | null
+  sync_version: number | null
+  online: boolean
+  behind: boolean
+  outdated: boolean
+}
+
+/** How a primary's replicas add up; every role sees the counts, administrators also the list. */
+export type SiteReplicasSummary = { total: number; online: number; behind: number; outdated: number }
+
+/** Whether a replica has applied the primary's current configuration. */
+export function replicaSyncState(pairing: Pick<SitePairing, 'behind' | 'sync_version'>): 'never' | 'behind' | 'current' {
+  if (pairing.sync_version === null) return 'never'
+  return pairing.behind ? 'behind' : 'current'
+}
+
+/** The status tone of a site's last contact with the other side. */
+export function contactTone(state: SiteContactState | undefined): 'positive' | 'danger' | 'neutral' {
+  if (state === 'online') return 'positive'
+  if (state === 'offline') return 'danger'
+  return 'neutral'
 }
 
 export type SiteComparison = {
@@ -37,6 +66,7 @@ export type SiteState = {
   link: ReplicaLink | null
   local: { providers: number; routes: number; keys: number }
   pairings?: SitePairing[]
+  replicas?: SiteReplicasSummary
   ok?: boolean
 }
 
@@ -153,6 +183,7 @@ export const siteLocalSettingKeys: readonly string[] = [
   'gateway_host',
   'gateway_port',
   'sing_box_path',
+  'update_mirrors',
 ]
 
 /** Whether a gateway settings key can be saved on a replica. */

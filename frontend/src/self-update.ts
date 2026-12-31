@@ -137,3 +137,68 @@ export async function followUpdate(
     if (deadline !== null && now() >= deadline) return { kind: 'timeout' }
   }
 }
+
+// The topbar's update hint (`GET /api/v1/update/hint`): the gateway's cached
+// release lookup, readable by every console role. The gateway refreshes a
+// stale lookup in the background, so a read may come back with `refreshing`.
+export type UpdateHint = {
+  latest_version: string | null
+  update_available: boolean
+  platform_supported: boolean
+  checked_at: string | null
+  error: string | null
+}
+
+export type UpdateHintRead = { hint: UpdateHint | null; refreshing: boolean }
+
+const UNKNOWN_HINT: UpdateHint = {
+  latest_version: null,
+  update_available: false,
+  platform_supported: false,
+  checked_at: null,
+  error: null,
+}
+
+export function parseUpdateHint(value: unknown): UpdateHintRead {
+  if (!value || typeof value !== 'object') return { hint: null, refreshing: false }
+  const raw = value as Record<string, unknown>
+  const source = raw.hint
+  const hint: UpdateHint = source && typeof source === 'object'
+    ? {
+        latest_version: typeof (source as UpdateHint).latest_version === 'string' ? (source as UpdateHint).latest_version : null,
+        update_available: (source as UpdateHint).update_available === true,
+        platform_supported: (source as UpdateHint).platform_supported === true,
+        checked_at: typeof (source as UpdateHint).checked_at === 'string' ? (source as UpdateHint).checked_at : null,
+        error: typeof (source as UpdateHint).error === 'string' ? (source as UpdateHint).error : null,
+      }
+    : UNKNOWN_HINT
+  return { hint, refreshing: raw.refreshing === true }
+}
+
+/** Browser-local version the operator chose not to be reminded about (a newer release still shows). */
+export const IGNORED_UPDATE_KEY = 'sepia.update-ignored.v1'
+
+export function readIgnoredUpdate(): string | null {
+  try {
+    const value = localStorage.getItem(IGNORED_UPDATE_KEY)
+    return value && /^[0-9A-Za-z.+-]{1,64}$/.test(value) ? value : null
+  } catch {
+    return null
+  }
+}
+
+/** `null` clears the ignored version. */
+export function writeIgnoredUpdate(version: string | null) {
+  try {
+    if (version) localStorage.setItem(IGNORED_UPDATE_KEY, version)
+    else localStorage.removeItem(IGNORED_UPDATE_KEY)
+  } catch {
+    // Storage unavailable: the hint stays as it is.
+  }
+}
+
+/** Whether the topbar shows its update icon for this read: a named newer release the operator has not ignored. */
+export function updateHintAvailable(hint: UpdateHint | null, ignoredVersion: string | null = null): boolean {
+  const latest = hint?.latest_version
+  return Boolean(hint?.update_available) && Boolean(latest) && latest !== ignoredVersion
+}

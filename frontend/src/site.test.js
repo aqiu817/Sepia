@@ -2,10 +2,12 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   comparisonRows,
+  contactTone,
   isSiteLocalSetting,
   normalizePairingName,
   normalizePairingToken,
   normalizePrimaryUrl,
+  replicaSyncState,
   siteErrorKey,
   siteHttpStatus,
   siteLocalSettingKeys,
@@ -45,14 +47,14 @@ test('pairing tokens and names reject blanks, whitespace and oversized input', (
 })
 
 test('site-local settings mirror the gateway rule and drive the settings lock', () => {
-  for (const key of ['workspace_name', 'gateway_host', 'gateway_port', 'sing_box_path']) {
+  for (const key of ['workspace_name', 'gateway_host', 'gateway_port', 'sing_box_path', 'update_mirrors']) {
     assert.equal(isSiteLocalSetting(key), true, key)
   }
   for (const key of ['max_attempts', 'log_bodies', 'privacy_enabled', 'model_normalize_router_prefixes']) {
     assert.equal(isSiteLocalSetting(key), false, key)
   }
-  assert.deepEqual([...siteLocalServerSettingKeys()].sort(), ['deployment', 'host', 'port', 'protocol', 'singBoxPath', 'workspace'])
-  assert.equal(siteLocalSettingKeys.length, 6)
+  assert.deepEqual([...siteLocalServerSettingKeys()].sort(), ['deployment', 'host', 'port', 'protocol', 'singBoxPath', 'updateMirrors', 'workspace'])
+  assert.equal(siteLocalSettingKeys.length, 7)
 })
 
 test('sync error codes map to translated keys, HTTP statuses included', () => {
@@ -94,4 +96,14 @@ test('comparison rows list channels, routes and keys in order', () => {
     ['siteCountRoutes', 2, 3],
     ['siteCountKeys', 0, 5],
   ])
+})
+
+test('replicaSyncState and contactTone read the primary-side status flags', () => {
+  assert.equal(replicaSyncState({ behind: true, sync_version: null }), 'never')
+  assert.equal(replicaSyncState({ behind: true, sync_version: 3 }), 'behind')
+  assert.equal(replicaSyncState({ behind: false, sync_version: 3 }), 'current')
+  assert.equal(contactTone('online'), 'positive')
+  assert.equal(contactTone('offline'), 'danger')
+  assert.equal(contactTone('never'), 'neutral')
+  assert.equal(contactTone(undefined), 'neutral')
 })

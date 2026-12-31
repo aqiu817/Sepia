@@ -202,7 +202,7 @@ pub(super) fn load_remotes(directory: &Path) -> Vec<RemoteStored> {
 }
 
 // An edit may initialize a missing file, but must never replace unreadable settings.
-fn read_remotes(directory: &Path) -> Result<Vec<RemoteStored>, RemoteSaveError> {
+pub(super) fn read_remotes(directory: &Path) -> Result<Vec<RemoteStored>, RemoteSaveError> {
     let bytes = match fs::read(remote_path(directory)) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),

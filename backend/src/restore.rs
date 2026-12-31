@@ -380,10 +380,7 @@ pub async fn validate_restore_target(snapshot_path: &Path, target: &Store) -> Re
     Ok(())
 }
 
-/// Everything a restore checks before it disturbs the gateway, so the
-/// restore check answers exactly what a restore would do: the snapshot fits
-/// this gateway's schema and carries an administrator, and a master key
-/// fixed by `SEPIA_MASTER_KEY` is the backup's own. `None` means restorable.
+/// Checks the snapshot and master key independently of the archive settings.
 pub async fn restore_blockers(
     state: &AppState,
     snapshot: &Path,
@@ -676,6 +673,18 @@ impl Drop for RemoveOnDrop {
     }
 }
 
+/// Shared by preflight and the restore itself, before draining any requests.
+pub(crate) async fn check_archive_for_restore(
+    state: &AppState,
+    snapshot: &Path,
+    metadata: &crate::backup::ArchiveMetadata,
+) -> Result<(), String> {
+    if let Some(message) = restore_blockers(state, snapshot, metadata.master_key()).await {
+        return Err(message);
+    }
+    crate::backup::check_retained_settings(state, metadata.master_key(), metadata.settings.as_ref())
+}
+
 /// Restores the archive at `archive` and returns the record it leaves: the
 /// archive is decrypted, checked that this gateway can adopt it, then run
 /// against a frozen gateway ([`run_restore`]). The caller has written the
@@ -710,7 +719,7 @@ pub async fn restore_archive<R: TransitionRuntime>(
         "checking",
         "checking that this gateway can restore the backup",
     );
-    if let Some(message) = restore_blockers(&state, &snapshot_path, metadata.master_key()).await {
+    if let Err(message) = check_archive_for_restore(&state, &snapshot_path, &metadata).await {
         set_phase(&directory, &mut record, "failed", &message);
         return record;
     }
@@ -764,6 +773,14 @@ pub async fn run_restore<R: TransitionRuntime>(
             return record;
         }
     };
+    // An already admitted settings edit may have finished during the drain.
+    // Recheck before staging a key or changing the database.
+    if let Err(message) =
+        crate::backup::check_retained_settings(&state, master_key, settings.as_ref())
+    {
+        set_phase(&directory, &mut record, "failed", &message);
+        return record;
+    }
     let marker_key = KeyStore::from_backup_master(master_key);
     let key_changes = master_key != state.keys.backup_master_key();
     // Stage the backup's key before the database commit: whichever step is
@@ -825,8 +842,7 @@ pub async fn run_restore<R: TransitionRuntime>(
         let _ = crate::backup::clear_staged_master_key(&directory);
         String::new()
     };
-    // The backup's own backup settings follow its data, so the restored
-    // gateway keeps the same recovery phrase, schedule and remote copy.
+    // Only settings carried by the archive replace the gateway's own files.
     let settings_note = match settings.as_ref() {
         Some(settings) => match crate::backup::apply_restore_settings(&directory, settings) {
             Ok(()) => String::new(),

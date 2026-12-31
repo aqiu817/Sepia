@@ -4,6 +4,7 @@ use sepia_gateway::{
     server::{AppState, app},
 };
 use serde_json::{Value, json};
+use sqlx::Connection;
 use std::net::SocketAddr;
 use tokio::net::TcpListener;
 
@@ -851,6 +852,94 @@ async fn anthropic_model_sync_reads_every_page_and_aborts_without_pruning_on_pag
 }
 
 #[tokio::test]
+async fn cancelling_model_sync_after_catalog_write_starts_returns_conflict() {
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    let upstream_started = Arc::new(Notify::new());
+    let upstream_release = Arc::new(Notify::new());
+    let started = upstream_started.clone();
+    let release = upstream_release.clone();
+    let upstream = serve(Router::new().route(
+        "/v1/models",
+        get(move || {
+            let started = started.clone();
+            let release = release.clone();
+            async move {
+                started.notify_one();
+                release.notified().await;
+                Json(json!({"data":[{"id":"new-model"}]}))
+            }
+        }),
+    ))
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("model-sync-cancel-write.db");
+    let store = Store::connect(&path).await.unwrap();
+    let provider = store
+        .create_provider(
+            NewProvider {
+                name: "write-stage".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: format!("http://{upstream}/v1"),
+                models: vec!["old-model".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "test-key",
+            &[],
+            &KeyStore::testing(),
+        )
+        .await
+        .unwrap();
+    let address = serve(app(AppState::for_testing(store.clone()).await)).await;
+    let client = reqwest::Client::new();
+    let cookie = admin(&client, address).await;
+    let url = format!(
+        "http://{address}/api/v1/providers/{}/models/sync",
+        provider.id
+    );
+    let started = client
+        .post(&url)
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(started.status(), axum::http::StatusCode::ACCEPTED);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        upstream_started.notified(),
+    )
+    .await
+    .unwrap();
+    let mut lock = sqlx::SqliteConnection::connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap();
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut lock)
+        .await
+        .unwrap();
+    upstream_release.notify_one();
+    let phase = wait_for_job(&client, &url, &cookie, |job| job["phase"] == "writing").await;
+    assert_eq!(phase["phase"], "writing");
+    let cancelled = client
+        .delete(&url)
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancelled.status(), axum::http::StatusCode::CONFLICT);
+    sqlx::query("ROLLBACK").execute(&mut lock).await.unwrap();
+    let completed = wait_for_job(&client, &url, &cookie, |job| job["phase"] == "done").await;
+    assert_eq!(completed["result"]["models"], json!(["new-model"]));
+    assert_eq!(
+        store.provider(provider.id).await.unwrap().models,
+        ["new-model"]
+    );
+}
+
+#[tokio::test]
 async fn provider_model_sync_discards_result_when_configuration_changes_during_discovery() {
     use axum::routing::get;
     use std::sync::Arc;
@@ -1027,7 +1116,7 @@ async fn sync_and_wait(client: &reqwest::Client, url: &str, cookie: &str) -> Val
     let status = response.status();
     let body: Value = response.json().await.unwrap();
     assert_eq!(status, axum::http::StatusCode::ACCEPTED, "{body}");
-    wait_for_job(client, url, cookie, |job| job["phase"] != "running").await
+    wait_for_job(client, url, cookie, |job| job["phase"] == "done").await
 }
 
 /// The manual sync is a job: the request answers at once, the per-key
@@ -1159,7 +1248,7 @@ async fn manual_sync_runs_as_a_job_with_per_key_progress_and_can_be_cancelled() 
         .await
         .unwrap();
     assert_eq!(cancelled.status(), axum::http::StatusCode::ACCEPTED);
-    let job = wait_for_job(&client, &url, &cookie, |job| job["phase"] != "running").await;
+    let job = wait_for_job(&client, &url, &cookie, |job| job["phase"] == "cancelled").await;
     assert_eq!(job["phase"], "cancelled");
     assert_eq!(store.config_version().await.unwrap(), version);
     assert_eq!(job["keys"][0]["state"], "cancelled");

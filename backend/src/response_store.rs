@@ -8,6 +8,8 @@ pub struct StoredResponse {
     pub id: String,
     pub model: String,
     pub status: String,
+    pub created_at: Option<i64>,
+    pub completed_at: Option<i64>,
     pub background: bool,
     pub conversation_id: Option<String>,
     pub previous_response_id: Option<String>,
@@ -21,6 +23,31 @@ pub struct StoredResponse {
 
 /// Responses a worker still owns. Terminal outcomes must never be overwritten.
 const ACTIVE_STATUSES: &str = "status IN ('queued','in_progress')";
+
+fn unix_seconds(date: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(date)
+        .ok()
+        .map(|date| date.timestamp())
+}
+
+// Old snapshots contain zeroes or omit dates. Use the row's original dates,
+// never the time of the read, and preserve valid (including fractional) values.
+fn restore_response_dates(value: &mut Value, created_at: Option<i64>, completed_at: Option<i64>) {
+    if value["object"] != "response" {
+        return;
+    }
+    if value["created_at"].as_f64().is_none_or(|time| time <= 0.0) {
+        value["created_at"] = json!(created_at);
+    }
+    if value["status"] != "completed" {
+        value["completed_at"] = Value::Null;
+    } else if value["completed_at"]
+        .as_f64()
+        .is_none_or(|time| time <= 0.0)
+    {
+        value["completed_at"] = json!(completed_at);
+    }
+}
 
 /// Merge terminal status (and an optional error object) into the stored body
 /// in Rust instead of SQL JSON functions, which are not portable across the
@@ -59,7 +86,7 @@ fn failed_orphan_response_json(
     previous_response_id: Option<&str>,
     output_items_json: &str,
     response_json: Option<&str>,
-) -> Result<String, String> {
+) -> Value {
     let error = json!({
         "code": "server_error",
         "message": "Response interrupted by gateway restart",
@@ -70,7 +97,7 @@ fn failed_orphan_response_json(
     {
         object.insert("status".into(), "failed".into());
         object.insert("error".into(), error);
-        return serde_json::to_string(&value).map_err(|error| error.to_string());
+        return value;
     }
     let output: Vec<Value> = serde_json::from_str(output_items_json).unwrap_or_default();
     let response_id = if id.starts_with("resp_") {
@@ -78,10 +105,9 @@ fn failed_orphan_response_json(
     } else {
         format!("resp_{id}")
     };
-    serde_json::to_string(&json!({
+    json!({
         "id": response_id,
         "object": "response",
-        "created_at": 0,
         "status": "failed",
         "output": output,
         "model": model,
@@ -92,8 +118,7 @@ fn failed_orphan_response_json(
         "error": error,
         "incomplete_details": null,
         "usage": null,
-    }))
-    .map_err(|error| error.to_string())
+    })
 }
 
 /// An item cursor must resolve to one row in the requested conversation.
@@ -207,6 +232,7 @@ fn public_conversation_item(mut item: Value, public_id: &str) -> Result<Value, S
 }
 
 impl super::Store {
+    /// Return the same creation instant as the persisted RFC3339 date, in API seconds.
     #[allow(clippy::too_many_arguments)]
     pub async fn create_response(
         &self,
@@ -218,13 +244,14 @@ impl super::Store {
         previous_response_id: Option<&str>,
         request_json: &Value,
         input_items: &[Value],
-    ) -> Result<(), String> {
-        let now = chrono::Utc::now().to_rfc3339();
+    ) -> Result<i64, String> {
+        let created = chrono::Utc::now();
+        let now = created.to_rfc3339();
         sqlx::query("INSERT INTO api_responses (id,client_key_id,model,status,background,conversation_id,previous_response_id,request_json,input_items_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
             .bind(id).bind(client_key_id).bind(model).bind("queued").bind(background).bind(conversation_id).bind(previous_response_id)
             .bind(request_json.to_string()).bind(serde_json::to_string(input_items).map_err(|e| e.to_string())?).bind(&now).bind(&now)
             .execute(&self.pool).await.map_err(|e| e.to_string())?;
-        Ok(())
+        Ok(created.timestamp())
     }
     pub async fn update_response(
         &self,
@@ -331,22 +358,41 @@ impl super::Store {
                 serde_json::from_str::<Vec<Value>>(row.get::<&str, _>(key))
                     .map_err(|e| e.to_string())
             };
+            let status: String = row.get("status");
+            let created_at = unix_seconds(row.get("created_at"));
+            let completed_at = if status == "completed" {
+                unix_seconds(row.get("updated_at"))
+            } else {
+                None
+            };
+            let mut response_json = row
+                .get::<Option<&str>, _>("response_json")
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|e| e.to_string())?;
+            if let Some(value) = &mut response_json {
+                restore_response_dates(value, created_at, completed_at);
+            }
+            let mut stream_events = parse_array("stream_events_json")?;
+            for event in &mut stream_events {
+                if let Some(value) = event.get_mut("response") {
+                    restore_response_dates(value, created_at, completed_at);
+                }
+            }
             Ok(StoredResponse {
                 id: row.get("id"),
                 model: row.get("model"),
-                status: row.get("status"),
+                status,
+                created_at,
+                completed_at,
                 background: row.get("background"),
                 conversation_id: row.get("conversation_id"),
                 previous_response_id: row.get("previous_response_id"),
                 request_json: parse("request_json")?,
-                response_json: row
-                    .get::<Option<&str>, _>("response_json")
-                    .map(serde_json::from_str)
-                    .transpose()
-                    .map_err(|e| e.to_string())?,
+                response_json,
                 input_items: parse_array("input_items_json")?,
                 output_items: parse_array("output_items_json")?,
-                stream_events: parse_array("stream_events_json")?,
+                stream_events,
                 cancel_requested: row.get("cancel_requested"),
             })
         })
@@ -372,7 +418,7 @@ impl super::Store {
             " FOR UPDATE"
         };
         let rows = sqlx::query(&format!(
-            "SELECT id,client_key_id,model,background,conversation_id,previous_response_id,response_json,output_items_json FROM api_responses WHERE NOT cancel_requested AND {ACTIVE_STATUSES} ORDER BY id LIMIT 16{lock}"
+            "SELECT id,client_key_id,model,background,conversation_id,previous_response_id,response_json,output_items_json,created_at FROM api_responses WHERE NOT cancel_requested AND {ACTIVE_STATUSES} ORDER BY id LIMIT 16{lock}"
         ))
         .fetch_all(&mut *transaction)
         .await
@@ -387,7 +433,7 @@ impl super::Store {
             let previous_response_id: Option<String> = row.get("previous_response_id");
             let response_json: Option<String> = row.get("response_json");
             let output_items_json: &str = row.get("output_items_json");
-            let body = failed_orphan_response_json(
+            let mut body = failed_orphan_response_json(
                 &id,
                 &model,
                 background,
@@ -395,13 +441,14 @@ impl super::Store {
                 previous_response_id.as_deref(),
                 output_items_json,
                 response_json.as_deref(),
-            )?;
+            );
+            restore_response_dates(&mut body, unix_seconds(row.get("created_at")), None);
             // Terminal outcomes and cancellation stay untouched: only rows
             // still owned by a vanished worker are transitioned.
             let result = sqlx::query(&format!(
                 "UPDATE api_responses SET status='failed',response_json=?,updated_at=? WHERE id=? AND client_key_id=? AND NOT cancel_requested AND {ACTIVE_STATUSES}"
             ))
-            .bind(body)
+            .bind(body.to_string())
             .bind(chrono::Utc::now().to_rfc3339())
             .bind(id)
             .bind(client_key_id)
@@ -629,7 +676,8 @@ impl super::Store {
         items: &[Value],
     ) -> Result<Value, String> {
         let id = format!("conv_{}", uuid::Uuid::new_v4().simple());
-        let now = chrono::Utc::now().to_rfc3339();
+        let created = chrono::Utc::now();
+        let now = created.to_rfc3339();
         let mut transaction = self.pool.begin().await.map_err(|e| e.to_string())?;
         sqlx::query("INSERT INTO conversations (id,client_key_id,metadata_json,created_at,updated_at) VALUES (?,?,?,?,?)").bind(&id).bind(client_key_id).bind(metadata.to_string()).bind(&now).bind(&now).execute(&mut transaction).await.map_err(|e| e.to_string())?;
         for (position, item) in items.iter().enumerate() {
@@ -637,21 +685,28 @@ impl super::Store {
             sqlx::query("INSERT INTO conversation_items (conversation_id,position,item_id,item_json) VALUES (?,?,?,?)").bind(&id).bind(position as i64).bind(item.get("id").and_then(Value::as_str)).bind(item.to_string()).execute(&mut transaction).await.map_err(|e| e.to_string())?;
         }
         transaction.commit().await.map_err(|e| e.to_string())?;
-        Ok(json!({"id":id,"object":"conversation","created_at":0,"metadata":metadata}))
+        Ok(
+            json!({"id":id,"object":"conversation","created_at":created.timestamp(),"metadata":metadata}),
+        )
     }
     pub async fn conversation(
         &self,
         client_key_id: i64,
         id: &str,
     ) -> Result<Option<Value>, String> {
-        let row =
-            sqlx::query("SELECT metadata_json FROM conversations WHERE id=? AND client_key_id=?")
-                .bind(id)
-                .bind(client_key_id)
-                .fetch_optional(&self.pool)
-                .await
+        let row = sqlx::query(
+            "SELECT metadata_json,created_at FROM conversations WHERE id=? AND client_key_id=?",
+        )
+        .bind(id)
+        .bind(client_key_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        row.map(|row| {
+            let metadata = serde_json::from_str::<Value>(row.get("metadata_json"))
                 .map_err(|e| e.to_string())?;
-        row.map(|row| Ok(json!({"id":id,"object":"conversation","created_at":0,"metadata":serde_json::from_str::<Value>(row.get("metadata_json")).map_err(|e| e.to_string())?}))).transpose()
+            Ok(json!({"id":id,"object":"conversation","created_at":unix_seconds(row.get("created_at")),"metadata":metadata}))
+        }).transpose()
     }
     pub async fn update_conversation(
         &self,

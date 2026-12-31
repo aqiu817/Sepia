@@ -1538,6 +1538,52 @@ fn saved_recovery(
     result[SALT_LEN..].copy_from_slice(&key);
     Ok(result)
 }
+
+/// Format 1 omits all settings; format 2 may omit individual files. Before
+/// switching keys, check only the credentials that will stay on this gateway.
+/// The schedule itself has no sealed fields.
+pub(crate) fn check_retained_settings(
+    state: &crate::server::AppState,
+    master_key: [u8; KEY_LEN],
+    settings: Option<&ArchiveSettings>,
+) -> Result<(), String> {
+    if master_key == state.keys.backup_master_key() {
+        return Ok(());
+    }
+    fn usable_if_present(path: PathBuf, check: impl FnOnce() -> bool) -> bool {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata.is_file() && check(),
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        }
+    }
+    let directory = &state.data_directory;
+    let keys = crate::KeyStore::from_backup_master(master_key);
+    let recovery = settings.is_some_and(|s| s.recovery.is_some())
+        || usable_if_present(recovery_path(directory), || {
+            saved_recovery(directory, &keys).is_ok()
+        });
+    // The listing reader hides broken files. Use the strict reader instead,
+    // including disabled destinations; opening one here performs no transfer.
+    let remotes = settings.is_some_and(|s| s.remote.is_some())
+        || usable_if_present(remote_path(directory), || {
+            remote::read_remotes(directory).is_ok_and(|stored| {
+                stored
+                    .iter()
+                    .all(|entry| remote::Destination::open(entry, &keys).is_ok())
+            })
+        });
+    let missing = match (recovery, remotes) {
+        (true, true) => return Ok(()),
+        (false, true) => "recovery phrase",
+        (true, false) => "remote destination",
+        (false, false) => "recovery phrase and remote destination",
+    };
+    Err(format!(
+        "this backup omits {missing} settings and its master key cannot use the local ones; \
+         restore on a fresh gateway and reconfigure the {missing} settings there"
+    ))
+}
+
 fn schedule_path(directory: &Path) -> PathBuf {
     directory.join("backup-schedule.json")
 }
@@ -2369,11 +2415,7 @@ async fn restore_preflight_checked(
         .map_err(|_| "backup verify close failed")?;
     // The checks a restore runs, so the answer is never "restorable" for an
     // archive the restore endpoint would refuse.
-    if let Some(message) =
-        crate::restore::restore_blockers(state, &temp, metadata.master_key()).await
-    {
-        return Err(message);
-    }
+    crate::restore::check_archive_for_restore(state, &temp, &metadata).await?;
     drop(guard);
     if let Some(job) = job
         && job.is_cancelled()

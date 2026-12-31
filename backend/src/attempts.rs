@@ -99,7 +99,7 @@ impl Store {
         &self,
         request_id: &str,
     ) -> Result<Vec<crate::observability::AttemptRecord>, String> {
-        let rows = sqlx::query("SELECT id, request_id, provider_id, provider_key_id, model, status, error, input_tokens, output_tokens, latency_ms, created_at FROM attempts WHERE request_id = ? ORDER BY id").bind(request_id).fetch_all(&self.pool).await.map_err(|e| e.to_string())?;
+        let rows = sqlx::query("SELECT id, request_id, provider_id, provider_key_id, model, protocol, status, error, input_tokens, output_tokens, latency_ms, created_at FROM attempts WHERE request_id = ? ORDER BY id").bind(request_id).fetch_all(&self.pool).await.map_err(|e| e.to_string())?;
         Ok(rows
             .into_iter()
             .map(|row| crate::observability::AttemptRecord {
@@ -108,6 +108,7 @@ impl Store {
                 provider_id: row.get("provider_id"),
                 provider_key_id: row.get("provider_key_id"),
                 model: row.get("model"),
+                protocol: row.get("protocol"),
                 status: row.get("status"),
                 error: row.get("error"),
                 input_tokens: row.get("input_tokens"),

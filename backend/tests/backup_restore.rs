@@ -382,6 +382,169 @@ async fn restore_adopts_the_master_key_of_another_gateway() {
     assert!(!target.path().join("restore-staged-master-key").exists());
 }
 
+async fn legacy_import(directory: &Path) -> (AppState, backup::BackupRecord, Vec<u8>) {
+    use std::fs;
+
+    let (_source, bytes) = archive_of("Source").await;
+    let store = Store::connect(&directory.join("sepia.db")).await.unwrap();
+    let state = state_for(store, directory, KeyStore::from_backup_master([9; 32])).await;
+    state.store.verify_keystore(&state.keys).await.unwrap();
+    let uploads = directory.join("backups");
+    fs::create_dir(&uploads).unwrap();
+    let upload = uploads.join(".test-upload.part");
+    // Same synthetic format-1 fixture as the archive reader test in backup.rs.
+    let start = 8 + 16 + 12 + 48 + 12 + 48;
+    let size = u32::from_be_bytes(bytes[start + 12..start + 16].try_into().unwrap()) as usize;
+    let legacy = [b"SEPIABK1", &bytes[8..start], &bytes[start + 16 + size..]].concat();
+    fs::write(&upload, legacy).unwrap();
+    let record = backup::import_archive(directory, &upload, RECOVERY_PHRASE, None)
+        .await
+        .unwrap();
+    (state, record, bytes)
+}
+
+#[tokio::test]
+async fn missing_backup_settings_never_strand_local_credentials_on_a_key_change() {
+    use std::fs;
+
+    let target = private_tempdir();
+    let directory = target.path();
+    let (state, record, bytes) = legacy_import(directory).await;
+    let uploads = directory.join("backups");
+    let archive = uploads.join(format!("{}.sepia", record.id));
+    let snapshot = uploads.join(".test.restore.db");
+    let check = || backup::restore_preflight(&state, &record.id, RECOVERY_PHRASE);
+    // A fresh gateway and an unencrypted schedule must remain restorable.
+    backup::save_config(
+        directory,
+        &backup::BackupConfig {
+            keep_daily: 23,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    check().await.unwrap();
+    backup::configure_recovery(directory, &state.keys, "local backup phrase").unwrap();
+    let recovery = directory.join("backup-recovery-key.json");
+    let before = fs::read(&recovery).unwrap();
+    let message = check()
+        .await
+        .expect_err("old recovery settings cannot follow a new key");
+    assert!(message.contains("recovery") && message.contains("reconfigure"));
+    assert!(
+        !uploads
+            .join(format!(".{}.restore-check.db", record.id))
+            .exists()
+    );
+
+    // Restore must enforce the same decision even if a check was never run.
+    // If it regresses, prevent key installation outside the fixture as well.
+    let staged = directory.join("restore-staged-master-key");
+    fs::create_dir(&staged).unwrap();
+    let outcome = restore::restore_archive(
+        state.clone(),
+        TestRuntime,
+        restore::begin_restore(directory, &record.id).unwrap(),
+        archive,
+        snapshot.clone(),
+        RECOVERY_PHRASE,
+        state.maintenance().try_operation().unwrap(),
+    )
+    .await;
+    assert_eq!(outcome.phase, "failed");
+    assert_eq!(outcome.message, message);
+    let saved = restore::read_restore_state(directory).unwrap().unwrap();
+    assert_eq!(saved.message, message);
+    assert!(!snapshot.exists());
+    assert!(staged.is_dir());
+    fs::remove_dir(staged).unwrap();
+    assert!(!state.store.initialized().await.unwrap());
+    state.store.verify_keystore(&state.keys).await.unwrap();
+    assert!(before == fs::read(&recovery).unwrap());
+    assert_eq!(backup::config(directory).keep_daily, 23);
+    assert!(state.maintenance().try_activity().is_some());
+
+    // Format 2 supplies a replacement for the incompatible recovery file.
+    let upload = uploads.join(".test-upload.part");
+    fs::write(&upload, bytes).unwrap();
+    let current = backup::import_archive(directory, &upload, RECOVERY_PHRASE, None)
+        .await
+        .unwrap();
+    let check_current = || backup::restore_preflight(&state, &current.id, RECOVERY_PHRASE);
+    check_current().await.unwrap();
+    assert!(before == fs::read(&recovery).unwrap());
+
+    // Legitimate settings already belonging to the restored key are usable.
+    backup::configure_recovery(directory, &KeyStore::testing(), RECOVERY_PHRASE).unwrap();
+    check().await.unwrap();
+    let local = serde_json::from_value(json!({
+        "name": "local", "target": {"kind": "local", "directory": directory}
+    }))
+    .unwrap();
+    backup::create_remote(directory, &state.keys, &local).unwrap();
+    check().await.unwrap();
+    let remote = serde_json::from_value(json!({
+        "name": "disabled", "enabled": false,
+        "target": {"kind": "webdav", "url": "https://example.invalid/backups",
+                   "username": "fixture", "password": "synthetic"}
+    }))
+    .unwrap();
+    backup::create_remote(directory, &state.keys, &remote).unwrap();
+    let remotes = directory.join("backup-remote.json");
+    let before = fs::read(&remotes).unwrap();
+    let message = check()
+        .await
+        .expect_err("a disabled remote still has a sealed secret");
+    assert!(message.contains("remote") && message.contains("reconfigure"));
+    assert!(!message.contains("example.invalid"));
+    assert!(before == fs::read(&remotes).unwrap());
+
+    // The corresponding format-2 archive does not carry remotes either.
+    assert_eq!(check_current().await.unwrap_err(), message);
+    // A damaged list must not be mistaken for an empty one.
+    fs::write(&remotes, b"{").unwrap();
+    assert_eq!(check().await.unwrap_err(), message);
+    assert_eq!(fs::read(remotes).unwrap(), b"{");
+}
+
+#[tokio::test]
+async fn missing_backup_settings_are_checked_again_after_draining() {
+    let target = private_tempdir();
+    let directory = target.path();
+    let (state, record, _) = legacy_import(directory).await;
+    let backups = directory.join("backups");
+    let snapshot = backups.join(".test.restore.db");
+    // Even on regression, never allow the test to install a key.
+    std::fs::create_dir(directory.join("restore-staged-master-key")).unwrap();
+    let editing = state.maintenance().try_activity().unwrap();
+    let restore = restore::restore_archive(
+        state.clone(),
+        TestRuntime,
+        restore::begin_restore(directory, &record.id).unwrap(),
+        backups.join(format!("{}.sepia", record.id)),
+        snapshot.clone(),
+        RECOVERY_PHRASE,
+        state.maintenance().try_operation().unwrap(),
+    );
+    let edit = async {
+        while !state.maintenance().is_closed() {
+            tokio::task::yield_now().await;
+        }
+        backup::configure_recovery(directory, &state.keys, "new local phrase").unwrap();
+        drop(editing);
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(restore, edit)
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcome.phase, "failed");
+    assert!(outcome.message.contains("reconfigure"));
+    assert!(!snapshot.exists());
+    assert!(!state.store.initialized().await.unwrap());
+    assert!(state.maintenance().try_activity().is_some());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_backup_without_an_administrator_is_refused_before_anything_is_replaced() {
     let directory = private_tempdir();

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowUpDown, Calendar, Layers, RefreshCw } from 'lucide-react'
 import { useLocale, useTranslation } from '../workspace'
-import { cachedApi } from '../api'
+import { cachedApi, type ApiAnalytics } from '../api'
 import { analyticsPeriodLabelKey, analyticsPeriods } from '../analytics'
 import type { TranslationKey } from '../i18n'
 import {
@@ -59,6 +59,9 @@ export function InsightsView() {
   const [metric, setMetric] = useState<UsageMetric>('cost')
   const [data, setData] = useState<UsageResponse | null>(null)
   const [state, setState] = useState<'loading' | 'ready' | 'error'>('loading')
+  // Details pruned by retention: the statistics come from the hourly rollup
+  // and the raw per-key breakdowns read empty (issue #34).
+  const [detailsPruned, setDetailsPruned] = useState(false)
   const sequence = useRef(0)
 
   const load = useCallback(async () => {
@@ -76,6 +79,15 @@ export function InsightsView() {
       if (current !== sequence.current) return
       setData(result)
       setState('ready')
+      // The disclosure is optional: a failed coverage read leaves the table.
+      try {
+        const coverage = await cachedApi<ApiAnalytics>('/api/v1/analytics?fields=coverage')
+        if (current === sequence.current) {
+          setDetailsPruned(Boolean(coverage.coverage?.details_pruned_through))
+        }
+      } catch {
+        /* the table stands without the disclosure */
+      }
     } catch {
       if (current === sequence.current) setState('error')
     }
@@ -245,6 +257,7 @@ export function InsightsView() {
         {state === 'loading' && groups.length === 0 && (
           <div className="empty-state compact-empty">{t('loading')}</div>
         )}
+        {detailsPruned && <p className="setting-note">{t('detailsPrunedNote')}</p>}
         <p className="setting-note">{t('insightsPendingNote')}</p>
       </section>
     </>

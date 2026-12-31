@@ -54,8 +54,18 @@ pub(crate) const MODEL: &str = "model";
 pub(crate) const UPSTREAM_MODEL: &str = "upstream_model";
 pub(crate) const PROVIDER: &str = "provider";
 pub(crate) const SERVED_PROVIDER_DIM: &str = "served_provider";
+/// The usage `client` (User-Agent) dimension: non-cancelled terminal
+/// requests grouped by the raw stored agent (`usage?group_by=client`).
+pub(crate) const CLIENT: &str = "client";
+/// The usage `route` dimension: non-cancelled terminal requests with a
+/// route (`usage?group_by=route`), unlike `route` which counts every status
+/// for `analytics.by_route`.
+pub(crate) const ROUTE_USAGE: &str = "route_usage";
+/// The key-scoped analytics totals/series dimension: every request of one
+/// key, cancelled and in-flight included (the unfiltered totals contract).
+pub(crate) const KEY_ALL: &str = "key_all";
 
-const DIMENSIONS: [&str; 7] = [
+const DIMENSIONS: [&str; 10] = [
     TOTAL,
     KEY,
     ROUTE,
@@ -63,6 +73,9 @@ const DIMENSIONS: [&str; 7] = [
     UPSTREAM_MODEL,
     PROVIDER,
     SERVED_PROVIDER_DIM,
+    CLIENT,
+    ROUTE_USAGE,
+    KEY_ALL,
 ];
 
 /// Column order shared by the rollup INSERT and its reads: request measures,
@@ -97,6 +110,22 @@ const ATTEMPT_COLUMNS: [&str; 5] = [
 
 const ROLLED_THROUGH: &str = "rolled_through";
 const HISTORY_THROUGH: &str = "history_through";
+/// The dimension set the rollup rows were aggregated with. A missing or
+/// older version resets the rollup once so the background task re-walks the
+/// history with every current dimension (reads stay exact on the raw rows
+/// meanwhile). Bumped to 2 when `client`, `route_usage` and `key_all` joined.
+const DIMS_VERSION: &str = "dims_version";
+const DIMS_VERSION_CURRENT: u32 = 2;
+/// Hour key through which request details were pruned while the statistics
+/// stayed (issue #34). Only ever advances; a full clear resets it.
+pub(crate) const DETAILS_PRUNED_THROUGH: &str = "details_pruned_through";
+/// The oldest request instant, frozen at the first details prune so `all`
+/// windows and coverage keep their start after the rows are gone.
+pub(crate) const FIRST_REQUEST_AT: &str = "first_request_at";
+/// Hour key below which `stats_retention_days` trimmed the rollup. The
+/// history walk never re-rolls below it; reads below it use the raw rows
+/// (the details may outlive the statistics). A full clear resets it.
+const STATS_PRUNED_THROUGH: &str = "stats_pruned_through";
 
 /// Pause between two background steps, long enough for inference and
 /// management writes to take the database's write lock in between.
@@ -158,17 +187,17 @@ impl Bucket {
     }
 }
 
-/// The rollup dimension behind a `group_by` name; `None` for the client
-/// (User-Agent) and route dimensions, which are aggregated from the raw
-/// rows (`usage?group_by=route` counts non-cancelled requests while the
-/// rollup's `route` rows serve `analytics.by_route`, which counts every
-/// status).
+/// The rollup dimension behind a usage `group_by` name. `route` maps to
+/// `route_usage` (non-cancelled terminal requests), never to the `route`
+/// dimension that serves `analytics.by_route` and counts every status.
 pub(crate) fn dimension(group_by: &str) -> Option<&'static str> {
     match group_by {
         "key" => Some(KEY),
         "model" => Some(MODEL),
         "upstream_model" => Some(UPSTREAM_MODEL),
         "provider" => Some(SERVED_PROVIDER_DIM),
+        "client" => Some(CLIENT),
+        "route" => Some(ROUTE_USAGE),
         _ => None,
     }
 }
@@ -333,7 +362,7 @@ fn ratio(sum: i64, count: i64) -> f64 {
     }
 }
 
-fn floor_hour(time: DateTime<Utc>) -> DateTime<Utc> {
+pub(crate) fn floor_hour(time: DateTime<Utc>) -> DateTime<Utc> {
     Utc.from_utc_datetime(&time.date_naive().and_hms_opt(time.hour(), 0, 0).unwrap())
 }
 
@@ -444,6 +473,9 @@ fn dim_group(kind: DatabaseKind, dim: &str) -> String {
         UPSTREAM_MODEL => format!("COALESCE({SERVED_MODEL}, '')"),
         SERVED_PROVIDER_DIM => format!("COALESCE({}, '')", cast_text(kind, SERVED_PROVIDER)),
         PROVIDER => format!("COALESCE({}, '')", cast_text(kind, "a.provider_id")),
+        CLIENT => "COALESCE(r.user_agent, '')".to_string(),
+        ROUTE_USAGE => "r.route".to_string(),
+        KEY_ALL => format!("COALESCE({}, '')", cast_text(kind, "r.client_key_id")),
         other => unreachable!("unknown usage rollup dimension {other}"),
     }
 }
@@ -453,7 +485,7 @@ fn dim_group(kind: DatabaseKind, dim: &str) -> String {
 /// its own integer value; every other dimension has no single-group read.
 fn group_column(dim: &str) -> &'static str {
     match dim {
-        KEY => "r.client_key_id",
+        KEY | KEY_ALL => "r.client_key_id",
         other => unreachable!("no single-group read of usage rollup dimension {other}"),
     }
 }
@@ -474,6 +506,13 @@ fn dim_filter(dim: &str) -> String {
         PROVIDER => format!(
             "(a.provider_id IS NOT NULL OR COALESCE(a.error, '') NOT LIKE '{BUDGET_DIAGNOSTIC_PREFIX}%') AND r.status != 'cancelled' AND {NOT_IN_FLIGHT}"
         ),
+        CLIENT => format!("r.status != 'cancelled' AND {NOT_IN_FLIGHT}"),
+        ROUTE_USAGE => format!(
+            "r.route IS NOT NULL AND r.route != '' AND r.status != 'cancelled' AND {NOT_IN_FLIGHT}"
+        ),
+        // The key-scoped analytics totals count every status, cancelled and
+        // in-flight included — no filter, like `total`.
+        KEY_ALL => String::new(),
         other => unreachable!("unknown usage rollup dimension {other}"),
     }
 }
@@ -722,13 +761,45 @@ async fn in_flight(
 }
 
 impl Store {
-    async fn rollup_meta(&self, key: &str) -> Result<Option<String>, String> {
+    pub(crate) async fn rollup_meta(&self, key: &str) -> Result<Option<String>, String> {
         let row = sqlx::query("SELECT value FROM usage_rollup_meta WHERE key = ?")
             .bind(key)
             .fetch_optional(&self.pool)
             .await
             .map_err(|error| error.to_string())?;
         Ok(row.map(|row| row.get::<String, _>("value")))
+    }
+
+    /// One-time upgrade to the current dimension set: a rollup built with
+    /// fewer dimensions cannot serve the new ones, so its rows, dirty markers
+    /// and watermarks are cleared once and the background task re-walks the
+    /// history. Until it catches up, reads fall back to the raw rows — exact,
+    /// only slower. Callers hold `rollup_lock`.
+    async fn ensure_dims_current(&self, kind: DatabaseKind) -> Result<(), String> {
+        let current = self
+            .rollup_meta(DIMS_VERSION)
+            .await?
+            .and_then(|value| value.parse::<u32>().ok());
+        if current.is_some_and(|version| version >= DIMS_VERSION_CURRENT) {
+            return Ok(());
+        }
+        let mut transaction = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|error| error.to_string())?;
+        clear_usage_rollup(&mut transaction).await?;
+        set_meta(
+            &mut transaction,
+            kind,
+            DIMS_VERSION,
+            &DIMS_VERSION_CURRENT.to_string(),
+        )
+        .await?;
+        transaction
+            .commit()
+            .await
+            .map_err(|error| error.to_string())
     }
 
     /// Extends the maintained coverage forward by up to [`READ_ROLL_HOURS`]
@@ -756,6 +827,7 @@ impl Store {
             return Ok((first, first));
         };
         let kind = self.pool.kind();
+        self.ensure_dims_current(kind).await?;
         let current = hour_key(now);
         // Without a forward watermark the history walk's is where rolling
         // resumes: an hour above it is not rolled yet and must not be read
@@ -906,15 +978,23 @@ impl Store {
         };
         let from = match from {
             Some(from) => parse_bound(from)?,
-            None => match sqlx::query_scalar::<_, Option<String>>(
-                "SELECT MIN(created_at) FROM requests",
-            )
-            .fetch_one(&self.pool)
-            .await
-            .map_err(|error| error.to_string())?
-            {
-                Some(first) => parse_bound(&first)?,
-                None => return Ok(Vec::new()),
+            None => match self.rollup_meta(FIRST_REQUEST_AT).await? {
+                // A details prune freezes the oldest instant in the meta so
+                // the `all` window keeps its start after the rows are gone.
+                // Floor it to its hour: that first hour's details are pruned,
+                // so the whole hour must read from the rollup, not from the
+                // emptied raw leading edge.
+                Some(first) => floor_hour(parse_bound(&first)?),
+                None => match sqlx::query_scalar::<_, Option<String>>(
+                    "SELECT MIN(created_at) FROM requests",
+                )
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|error| error.to_string())?
+                {
+                    Some(first) => parse_bound(&first)?,
+                    None => return Ok(Vec::new()),
+                },
             },
         };
         if from >= to {
@@ -1060,46 +1140,183 @@ impl Store {
             .map_err(|error| error.to_string())
     }
 
-    /// Trim the empty prefix of the rolled history and refresh its boundary,
-    /// keeping the hours of requests that still exist (older in-flight ones
-    /// included). Each deletion batch also marks its own hours dirty in
-    /// case history arrives before this pass.
+    /// Trims the rolled statistics below `cutoff` (`stats_retention_days`),
+    /// independent of the request details: the rows below the floor may still
+    /// exist, and reads below the advanced watermark serve them raw. The floor
+    /// only advances, and the history walk never re-rolls below it.
     pub(crate) async fn prune_usage_rollup(&self, cutoff: DateTime<Utc>) -> Result<(), String> {
         let _serial = self.rollup_lock.lock().await;
+        let kind = self.pool.kind();
+        self.ensure_dims_current(kind).await?;
+        let mut transaction = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|error| error.to_string())?;
+        let boundary = floor_hour(cutoff);
+        let stored_floor = sqlx::query("SELECT value FROM usage_rollup_meta WHERE key = ?")
+            .bind(STATS_PRUNED_THROUGH)
+            .fetch_optional(&mut transaction)
+            .await
+            .map_err(|error| error.to_string())?
+            .map(|row| row.get::<String, _>("value"));
+        let floor = match stored_floor {
+            Some(floor) => hour_of_key(&floor)?.max(boundary),
+            None => boundary,
+        };
+        let floor_key = hour_key(floor);
+        for table in ["usage_hourly", "usage_hourly_dirty"] {
+            sqlx::query(&format!("DELETE FROM {table} WHERE hour < ?"))
+                .bind(&floor_key)
+                .execute(&mut transaction)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        set_meta(&mut transaction, kind, STATS_PRUNED_THROUGH, &floor_key).await?;
+        // Reads below the floor must use the raw rows: advance the history
+        // watermark to it when the walk had already reached that far. A walk
+        // still above the floor keeps its watermark (the hours between are
+        // not rolled yet) and stops at the floor on its way down.
+        let history = sqlx::query("SELECT value FROM usage_rollup_meta WHERE key = ?")
+            .bind(HISTORY_THROUGH)
+            .fetch_optional(&mut transaction)
+            .await
+            .map_err(|error| error.to_string())?
+            .map(|row| row.get::<String, _>("value"));
+        if let Some(history) = history
+            && hour_of_key(&history)? <= floor
+        {
+            set_meta(&mut transaction, kind, HISTORY_THROUGH, &floor_key).await?;
+        }
+        transaction
+            .commit()
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// Extends the rolled coverage over every hour that holds requests below
+    /// the history watermark, before the request details below `cutoff_hour`
+    /// are pruned, so every pruned hour is already aggregated and the
+    /// statistics survive the deletion (issue #34). One hour per write with
+    /// the background pause between steps; empty hours need no row (the raw
+    /// rows and the rollup both read empty for them), so a sparse old history
+    /// does not pay for the hours between its requests. The watermark then
+    /// drops to the lowest rolled hour so reads serve the pruned hours from
+    /// the rollup. The cutoff's own hour is rolled too while it is already
+    /// closed: a prune only removes its rows before the cutoff, and the roll
+    /// keeps them. The open current hour is never rolled here; the keep-stats
+    /// clear keeps its details.
+    pub(crate) async fn roll_history_down_to(
+        &self,
+        cutoff_hour: DateTime<Utc>,
+    ) -> Result<(), String> {
+        let _serial = self.rollup_lock.lock().await;
+        let kind = self.pool.kind();
+        // Upgrade first: a later read must not reset the coverage this builds.
+        self.ensure_dims_current(kind).await?;
+        let history = match self.rollup_meta(HISTORY_THROUGH).await? {
+            Some(key) => hour_of_key(&key)?,
+            None => floor_hour(Utc::now()),
+        };
+        let hours: Vec<String> = sqlx::query(&format!(
+            "SELECT DISTINCT {} AS hour FROM requests r WHERE r.created_at < ? ORDER BY hour",
+            hour_expr(kind, "r.created_at")
+        ))
+        .bind(bound(history))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .map(|row| row.get::<String, _>("hour"))
+        .collect();
+        let mut lowest: Option<DateTime<Utc>> = None;
+        for key in hours {
+            let hour = hour_of_key(&key)?;
+            let mut transaction = self
+                .pool
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .map_err(|error| error.to_string())?;
+            rollup_range(&mut transaction, kind, hour, hour + Duration::hours(1)).await?;
+            transaction
+                .commit()
+                .await
+                .map_err(|error| error.to_string())?;
+            lowest.get_or_insert(hour);
+            tokio::time::sleep(ROLLUP_STEP_PAUSE).await;
+        }
+        if let Some(lowest) = lowest.filter(|lowest| *lowest < history) {
+            let mut transaction = self
+                .pool
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .map_err(|error| error.to_string())?;
+            set_meta(&mut transaction, kind, HISTORY_THROUGH, &hour_key(lowest)).await?;
+            // Without a forward watermark the coverage ends where the walk
+            // began; the hours above it were rolled forward already.
+            let rolled = sqlx::query("SELECT value FROM usage_rollup_meta WHERE key = ?")
+                .bind(ROLLED_THROUGH)
+                .fetch_optional(&mut transaction)
+                .await
+                .map_err(|error| error.to_string())?;
+            if rolled.is_none() {
+                set_meta(&mut transaction, kind, ROLLED_THROUGH, &hour_key(history)).await?;
+            }
+            transaction
+                .commit()
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        let now = floor_hour(Utc::now());
+        if cutoff_hour < now {
+            self.rollup_hours(kind, cutoff_hour, cutoff_hour + Duration::hours(1))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Discloses a details prune: the hour through which details were deleted
+    /// (only ever advances) and, on the first prune, the oldest request instant
+    /// frozen so `all` windows and coverage keep their start after the rows go.
+    pub(crate) async fn record_details_pruned(
+        &self,
+        through: DateTime<Utc>,
+        first_request_at: Option<&str>,
+    ) -> Result<(), String> {
         let kind = self.pool.kind();
         let mut transaction = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|error| error.to_string())?;
-        // Verify the empty prefix under the same write lock as the prune.
-        // A relaxed setting can leave requests before the last batch's cutoff.
-        let first_kept = sqlx::query_scalar::<_, Option<String>>(
-            "SELECT MIN(created_at) FROM requests WHERE created_at < ?",
-        )
-        .bind(cutoff.to_rfc3339())
-        .fetch_one(&mut transaction)
-        .await
-        .map_err(|error| error.to_string())?;
-        let boundary = floor_hour(
-            first_kept
-                .as_deref()
-                .map(parse_bound)
-                .transpose()?
-                .unwrap_or(cutoff),
-        );
-        let boundary_key = hour_key(boundary);
-        for table in ["usage_hourly", "usage_hourly_dirty"] {
-            sqlx::query(&format!("DELETE FROM {table} WHERE hour < ?"))
-                .bind(&boundary_key)
-                .execute(&mut transaction)
+        let stored = sqlx::query("SELECT value FROM usage_rollup_meta WHERE key = ?")
+            .bind(DETAILS_PRUNED_THROUGH)
+            .fetch_optional(&mut transaction)
+            .await
+            .map_err(|error| error.to_string())?
+            .map(|row| row.get::<String, _>("value"));
+        let advance = match stored {
+            Some(stored) => hour_of_key(&stored)? < through,
+            None => true,
+        };
+        if advance {
+            set_meta(
+                &mut transaction,
+                kind,
+                DETAILS_PRUNED_THROUGH,
+                &hour_key(through),
+            )
+            .await?;
+        }
+        if let Some(first) = first_request_at {
+            let frozen = sqlx::query("SELECT value FROM usage_rollup_meta WHERE key = ?")
+                .bind(FIRST_REQUEST_AT)
+                .fetch_optional(&mut transaction)
                 .await
                 .map_err(|error| error.to_string())?;
-        }
-        let history = self.rollup_meta(HISTORY_THROUGH).await?;
-        let history_at = history.as_deref().map(hour_of_key).transpose()?;
-        if let Some(start) = history_at.filter(|at| *at <= boundary) {
-            rollup_range(&mut transaction, kind, start, boundary + Duration::hours(1)).await?;
+            if frozen.is_none() {
+                set_meta(&mut transaction, kind, FIRST_REQUEST_AT, first).await?;
+            }
         }
         transaction
             .commit()
@@ -1112,6 +1329,7 @@ impl Store {
     pub async fn maintain_usage_rollup_step(&self) -> Result<bool, String> {
         let _serial = self.rollup_lock.lock().await;
         let kind = self.pool.kind();
+        self.ensure_dims_current(kind).await?;
         let current = floor_hour(Utc::now());
         // A gateway that ran the history walk before the forward watermark
         // existed resumes rolling from where the walk reached.
@@ -1131,7 +1349,9 @@ impl Store {
             self.set_meta(ROLLED_THROUGH, &hour_key(to)).await?;
             return Ok(true);
         }
-        // History below `history_through`.
+        // History below `history_through`. The walk never re-rolls below the
+        // stats-retention floor: those hours were trimmed on purpose and the
+        // raw rows (still retained longer) serve reads below the watermark.
         let first =
             match sqlx::query_scalar::<_, Option<String>>("SELECT MIN(created_at) FROM requests")
                 .fetch_one(&self.pool)
@@ -1141,6 +1361,10 @@ impl Store {
                 Some(first) => parse_bound(&first).map(floor_hour)?,
                 None => return Ok(false),
             };
+        let first = match self.rollup_meta(STATS_PRUNED_THROUGH).await? {
+            Some(floor) => first.max(hour_of_key(&floor)?),
+            None => first,
+        };
         // The walk starts at the hour it began: from there the closed hours
         // are rolled forward.
         let first_walk = history_stored.is_none();
@@ -1268,16 +1492,23 @@ async fn set_meta(
 }
 
 /// Empties the rollup tables inside a transaction that replaces or clears the
-/// request rows.
+/// request rows. The watermarks and the prune disclosures go with them (the
+/// details are gone or came back); `dims_version` stays so the upgrade does
+/// not run again.
 pub(crate) async fn clear_usage_rollup(
     transaction: &mut DatabaseTransaction<'_>,
 ) -> Result<(), String> {
-    for table in ["usage_hourly", "usage_hourly_dirty", "usage_rollup_meta"] {
+    for table in ["usage_hourly", "usage_hourly_dirty"] {
         sqlx::query(&format!("DELETE FROM {table}"))
             .execute(&mut *transaction)
             .await
             .map_err(|error| error.to_string())?;
     }
+    sqlx::query("DELETE FROM usage_rollup_meta WHERE key != ?")
+        .bind(DIMS_VERSION)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|error| error.to_string())?;
     Ok(())
 }
 

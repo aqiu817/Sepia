@@ -925,6 +925,7 @@ async fn backend_contract(backend: Backend) {
             provider_id: Some(provider.id),
             provider_key_id: Some(scoped_keys[0].id),
             model: "scoped-a",
+            protocol: None,
             status: "retry",
             error: Some("upstream HTTP 503 Service Unavailable (responses)"),
             input_tokens: 0,
@@ -939,6 +940,7 @@ async fn backend_contract(backend: Backend) {
             provider_id: Some(provider.id),
             provider_key_id: Some(scoped_keys[0].id),
             model: "scoped-a",
+            protocol: None,
             status: "success",
             error: None,
             input_tokens: 7,
@@ -1596,6 +1598,7 @@ async fn backend_contract(backend: Backend) {
             provider_id: Some(doomed.id),
             provider_key_id: None,
             model: "scoped-a",
+            protocol: None,
             status: "failed",
             error: Some("upstream HTTP 500 Internal Server Error (chat)"),
             input_tokens: 0,
@@ -1769,6 +1772,6 @@ async fn backend_contract(backend: Backend) {
     );
     side.close().await;
 
-    store.clear_requests(None).await.unwrap();
+    store.clear_requests(None, false).await.unwrap();
     assert!(store.requests().await.unwrap().is_empty());
 }

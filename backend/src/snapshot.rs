@@ -81,15 +81,20 @@ pub struct Snapshots {
     refresh: tokio::sync::Mutex<()>,
 }
 async fn snapshot(store: &Store) -> Result<ConfigSnapshot, String> {
-    let settings = store.settings().await?;
-    let prices = store
-        .model_prices()
+    let mut connection = store
+        .pool
+        .read_connection()
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut tx = connection.begin_read().await.map_err(|e| e.to_string())?;
+    let settings = Store::settings_on(&mut tx).await?;
+    let prices = Store::model_prices_on(&mut tx)
         .await?
         .into_iter()
         .map(|(provider_id, model, input, output, _, _)| ((provider_id, model), (input, output)))
         .collect();
     let mut contexts = HashMap::new();
-    for (model, meta) in store.model_metadata().await? {
+    for (model, meta) in Store::metadata_rows(&mut tx).await? {
         if meta.context_length > 0 {
             contexts
                 .entry(crate::metadata::bare_id(&model))
@@ -97,22 +102,14 @@ async fn snapshot(store: &Store) -> Result<ConfigSnapshot, String> {
                 .or_insert(meta.context_length);
         }
     }
+    let providers = Store::providers_tx(&mut tx).await?;
+    let routes = Store::routes_tx(&mut tx).await?;
+    let monitors = Store::provider_monitors_on(&mut tx).await?;
+    tx.commit().await.map_err(|e| e.to_string())?;
     Ok(ConfigSnapshot {
-        providers: store
-            .providers()
-            .await?
-            .into_iter()
-            .filter(|provider| provider.enabled)
-            .collect(),
-        routes: store
-            .routes()
-            .await?
-            .into_iter()
-            .filter(|route| route.enabled)
-            .collect(),
-        provider_monitors: store
-            .provider_monitors()
-            .await?
+        providers: providers.into_iter().filter(|p| p.enabled).collect(),
+        routes: routes.into_iter().filter(|r| r.enabled).collect(),
+        provider_monitors: monitors
             .into_iter()
             .map(|monitor| (monitor.provider_id, monitor))
             .collect(),

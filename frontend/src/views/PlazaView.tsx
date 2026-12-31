@@ -13,6 +13,7 @@ import {
   MessageSquareText,
   Music2,
   RefreshCw,
+  Ruler,
   Search,
   ShieldCheck,
   Sparkles,
@@ -23,11 +24,12 @@ import { useWorkspace, useLocale, useTranslation } from '../workspace'
 import { api, ApiError, mapMetadataSyncAnswer, mapMetadataSyncJob, type ApiMetadataSyncJob, type ApiMetadataSyncResult, type MetadataSyncJob } from '../api'
 import { pollSyncJob } from '../sync-poll'
 import { CopyButton, ProviderMark } from '../components/Provider'
-import { Modal, SectionHeading, StatusText, Toggle, useIsDarkSurface } from '../components/UI'
+import { InfoTip, Modal, SectionHeading, StatusText, Toggle, useIsDarkSurface } from '../components/UI'
 import { Dropdown } from '../components/Dropdown'
 import { PlazaReference } from '../components/PlazaReference'
 import { PlazaPriceEditor, type PriceTarget } from '../components/PlazaPriceEditor'
 import { ModelFingerprintDialog, type ModelFingerprintTarget } from '../components/ModelFingerprintDialog'
+import { ContextProbeDialog, type ContextProbeTarget } from '../components/ContextProbeDialog'
 import {
   catalogTimestamp,
   channelPriceRange,
@@ -55,6 +57,7 @@ import { strategyLabelKey } from '../route-strategy'
 import { getModelBrand, ModelAvatar } from '../model-brand'
 import { formatRequestDateTime } from '../analytics'
 import { currencyCode } from '../display-format.ts'
+import { formatCount } from '../usage'
 
 const METADATA_SYNC_PATH = '/api/v1/models/metadata/sync'
 const DEFAULT_FILTERS = {
@@ -242,6 +245,7 @@ export function PlazaView() {
   const [loading, setLoading] = useState(true)
   const [priceTarget, setPriceTarget] = useState<PriceTarget | null>(null)
   const [fingerprintTarget, setFingerprintTarget] = useState<ModelFingerprintTarget | null>(null)
+  const [contextTarget, setContextTarget] = useState<ContextProbeTarget | null>(null)
   const [selectedModel, setSelectedModel] = useState<string | null>(null)
   const [selectedBase, setSelectedBase] = useState<string | null>(null)
 
@@ -433,6 +437,18 @@ export function PlazaView() {
       for (const channel of model.channels) seen.set(channel.providerId, channel.provider)
     }
     return [...seen.entries()].sort((a, b) => a[1].localeCompare(b[1]))
+  }, [models])
+
+  // Every channel of one provider carries the same provider-wide all-time
+  // token total, so the first channel seen names the provider's total.
+  const providerTokens = useMemo(() => {
+    const totals = new Map<number, number>()
+    for (const model of models) {
+      for (const channel of model.channels) {
+        if (!totals.has(channel.providerId)) totals.set(channel.providerId, channel.tokens)
+      }
+    }
+    return totals
   }, [models])
 
   const groupOptions = useMemo(() => {
@@ -808,7 +824,7 @@ export function PlazaView() {
                 <div className="plaza-provider-info">
                   <strong>{provider.name}</strong>
                   <span>
-                    {groupLabel(provider.group)} · {t('plazaProviderModels', { count: provider.modelsList.length })}
+                    {groupLabel(provider.group)} · {t('plazaProviderModels', { count: provider.modelsList.length })} · {t('plazaChannelTokens', { count: formatCount(providerTokens.get(provider.id) ?? 0, locale) })}
                   </span>
                 </div>
                 <StatusText tone={provider.enabled ? 'positive' : 'neutral'}>
@@ -852,6 +868,7 @@ export function PlazaView() {
         onClose={() => {
           setPriceTarget(null)
           setFingerprintTarget(null)
+          setContextTarget(null)
           setSelectedModel(null)
           setSelectedBase(null)
         }}
@@ -919,6 +936,9 @@ export function PlazaView() {
                     <strong>{channel.provider}</strong>
                     <span>{groupLabel(channel.groupId)}</span>
                     <span>{t('plazaKeysServe', { count: channel.keyCount })}</span>
+                    <span className="tabular">
+                      {t('plazaChannelTokens', { count: formatCount(channel.tokens, locale) })} <InfoTip text={t('plazaChannelTokensHint')} />
+                    </span>
                     <StatusText tone={available ? 'positive' : 'neutral'}>
                       {t(available ? 'plazaAvailable' : 'plazaUnavailable')}
                     </StatusText>
@@ -931,6 +951,23 @@ export function PlazaView() {
                       >
                         <Sparkles size={15} aria-hidden="true" />
                         {t('plazaFingerprint')}
+                      </button>
+                    )}
+                    {session?.can_edit && (
+                      <button
+                        type="button"
+                        className="button secondary plaza-fingerprint-button"
+                        onClick={() => setContextTarget({
+                          providerId: channel.providerId,
+                          provider: channel.provider,
+                          model: variant.model,
+                          advertisedTokens: variant.metadata?.contextLength ?? null,
+                          inputPriceMicros: channel.inputPriceMicros,
+                        })}
+                        title={t('plazaContextProbeHint')}
+                      >
+                        <Ruler size={15} aria-hidden="true" />
+                        {t('plazaContextProbe')}
                       </button>
                     )}
                     {session?.can_edit && (
@@ -982,6 +1019,13 @@ export function PlazaView() {
           <ModelFingerprintDialog
             target={fingerprintTarget}
             onClose={() => setFingerprintTarget(null)}
+          />
+        )}
+        {contextTarget && (
+          <ContextProbeDialog
+            target={contextTarget}
+            onClose={() => setContextTarget(null)}
+            onNotify={notify}
           />
         )}
       </Modal>

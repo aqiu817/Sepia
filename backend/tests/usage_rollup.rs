@@ -1,7 +1,8 @@
 //! The hourly usage rollup (`backend/src/rollup.rs`): windowed aggregates are
 //! read from the rollup, a closed hour that still held an in-flight request is
-//! re-aggregated once that request finishes, and retention or a cleared
-//! history is reflected by the next read.
+//! re-aggregated once that request finishes, a details retention prune keeps
+//! the statistics (issue #34), `stats_retention_days` trims them independently,
+//! and a full clear empties the rollup with the requests.
 use chrono::DurationRound;
 use sepia_gateway::{
     KeyStore, NewProvider, ProviderProtocol, Store, UpsertClientKey,
@@ -871,12 +872,15 @@ async fn retention_fixture(
     (store, pool, hour)
 }
 
+/// The raw rows and the model-dimension read of one window. After a details
+/// prune they differ on purpose: the rows are gone, the statistics stay.
 async fn assert_rolled_requests(
     store: &Store,
     pool: &sqlx::SqlitePool,
     hour: chrono::DateTime<chrono::Utc>,
     hours: i64,
-    expected: i64,
+    expected_raw: i64,
+    expected_rolled: i64,
 ) {
     let from = hour.to_rfc3339();
     let to = (hour + chrono::Duration::hours(hours)).to_rfc3339();
@@ -888,14 +892,14 @@ async fn assert_rolled_requests(
     .fetch_one(pool)
     .await
     .unwrap();
-    assert_eq!(raw, expected);
+    assert_eq!(raw, expected_raw);
     let usage = store
         .usage_for("custom", "model", Some(&from), Some(&to), None)
         .await
         .unwrap();
-    assert_eq!(usage["totals"]["requests"], raw);
-    if raw > 0 {
-        assert_eq!(usage["groups"][0]["requests"], raw);
+    assert_eq!(usage["totals"]["requests"], expected_rolled);
+    if expected_rolled > 0 {
+        assert_eq!(usage["groups"][0]["requests"], expected_rolled);
     } else {
         assert!(usage["groups"].as_array().unwrap().is_empty());
     }
@@ -907,7 +911,9 @@ async fn check_relaxed_retention(seeded: i64, days: u64) {
     let (store, pool, hour) = retention_fixture(&path, seeded, false, days).await;
     let events = sepia_gateway::events::Events::new();
     assert_eq!(store.enforce_retention(&events).await.unwrap(), 100);
-    assert_rolled_requests(&store, &pool, hour, 1, seeded - 100).await;
+    // The relaxed window keeps the newer details; the statistics of the
+    // pruned batch stay in the rollup either way (issue #34).
+    assert_rolled_requests(&store, &pool, hour, 1, seeded - 100, seeded).await;
 }
 
 #[tokio::test]
@@ -917,25 +923,35 @@ async fn unchanged_retention_removes_all_batches() {
     let (store, pool, hour) = retention_fixture(&path, 251, false, 1).await;
     let events = sepia_gateway::events::Events::new();
     assert_eq!(store.enforce_retention(&events).await.unwrap(), 251);
-    assert_rolled_requests(&store, &pool, hour, 1, 0).await;
+    // Every detail went; the rolled statistics of the hour survive.
+    assert_rolled_requests(&store, &pool, hour, 1, 0, 251).await;
 }
 
 #[tokio::test]
-async fn failed_dirty_marker_rolls_back_the_request_batch() {
+async fn failed_delete_batch_rolls_back_the_request_batch() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("retention.db");
     let (store, pool, hour) = retention_fixture(&path, 101, false, 0).await;
     sqlx::query(
-        "CREATE TRIGGER fail_marker BEFORE INSERT ON usage_hourly_dirty BEGIN
-            SELECT RAISE(ABORT, 'marker failed');
+        "CREATE TRIGGER fail_delete BEFORE DELETE ON requests BEGIN
+            SELECT RAISE(ABORT, 'delete failed');
          END",
     )
     .execute(&pool)
     .await
     .unwrap();
     let error = store.prune_requests(1).await.unwrap_err();
-    assert!(error.contains("marker failed"));
-    assert_rolled_requests(&store, &pool, hour, 1, 101).await;
+    assert!(error.contains("delete failed"));
+    // Nothing went: the details and their statistics are both intact, and no
+    // prune disclosure was recorded.
+    assert_rolled_requests(&store, &pool, hour, 1, 101, 101).await;
+    let disclosed: Option<String> = sqlx::query_scalar(
+        "SELECT value FROM usage_rollup_meta WHERE key = 'details_pruned_through'",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    assert_eq!(disclosed, None);
 }
 
 // Poll the sweep only until the trigger's change is visible on another
@@ -971,7 +987,8 @@ async fn interrupted_prune_recovers_on_first_read_after_restart() {
     let pool = sqlite_pool(&path).await;
     assert_eq!(store.enforce_retention(&events).await.unwrap(), 0);
     while store.maintain_usage_rollup_step().await.unwrap() {}
-    assert_rolled_requests(&store, &pool, hour, 1, 1).await;
+    // The interrupted batch's details are gone; its statistics survived.
+    assert_rolled_requests(&store, &pool, hour, 1, 1, 101).await;
 }
 
 #[tokio::test]
@@ -987,11 +1004,13 @@ async fn late_history_does_not_hide_the_partially_deleted_hour() {
         () = first_batch_committed(&pool) => {}
     }
     let previous = hour - chrono::Duration::hours(1);
+    // The prune no longer marks its hours dirty: the rollup already covers
+    // them and is their source of truth now (issue #34).
     let dirty: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM usage_hourly_dirty")
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(dirty, 2);
+    assert_eq!(dirty, 0);
     // A late replica write and its dirty marker commit together before pruning.
     let mut tx = pool.begin().await.unwrap();
     sqlx::query(
@@ -1009,9 +1028,11 @@ async fn late_history_does_not_hide_the_partially_deleted_hour() {
         .unwrap();
     tx.commit().await.unwrap();
     assert_eq!(sweep.await.unwrap(), 100);
-    assert_rolled_requests(&store, &pool, hour, 1, 1).await;
-    assert_rolled_requests(&store, &pool, previous, 1, 1).await;
-    assert_rolled_requests(&store, &pool, previous, 2, 2).await;
+    // The pruned hour keeps its rolled statistics; the late history's own
+    // hour is re-aggregated from the raw rows its dirty marker names.
+    assert_rolled_requests(&store, &pool, hour, 1, 1, 100).await;
+    assert_rolled_requests(&store, &pool, previous, 1, 1, 1).await;
+    assert_rolled_requests(&store, &pool, previous, 2, 2, 101).await;
 }
 
 #[tokio::test]
@@ -1025,7 +1046,7 @@ async fn relaxed_retention_preserves_a_partial_hour_after_switching_to_forever()
 }
 
 #[tokio::test]
-async fn retention_and_a_cleared_history_reach_the_rollup() {
+async fn retention_keeps_the_rollup_and_a_full_clear_empties_it() {
     let (base, client, store, path, _directory, _server, _state) = harness().await;
     let cookie = bootstrap_and_login(&client, &base).await;
     let key = store
@@ -1035,8 +1056,6 @@ async fn retention_and_a_cleared_history_reach_the_rollup() {
     let pool = sqlite_pool(&path).await;
     let three_days_ago = chrono::Utc::now() - chrono::Duration::days(3);
     backdated(&pool, "old", key.id, "success", three_days_ago).await;
-    // The earliest row always sits in a window's leading part hour, which is
-    // read raw; a second row two hours later lands in a rolled-up hour.
     backdated(
         &pool,
         "older",
@@ -1045,10 +1064,11 @@ async fn retention_and_a_cleared_history_reach_the_rollup() {
         three_days_ago + chrono::Duration::hours(2),
     )
     .await;
-    // A first read answers from the raw rows; the background pass rolls the
-    // old hours up.
     let first = analytics(&client, &base, &cookie).await;
     assert_eq!(first["requests"], 2);
+    let first_at = first["coverage"]["first_request_at"].clone();
+    assert_eq!(first["coverage"]["has_usage"], true);
+    assert_eq!(first["coverage"]["details_pruned_through"], Value::Null);
     while store.maintain_usage_rollup_step().await.unwrap() {}
     let rolled: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM usage_hourly")
         .fetch_one(&pool)
@@ -1056,32 +1076,610 @@ async fn retention_and_a_cleared_history_reach_the_rollup() {
         .unwrap();
     assert!(rolled > 0);
 
-    // Retention removes the old requests: the rollup forgets their hours.
+    // Retention removes the old DETAILS; the statistics survive (issue #34),
+    // the coverage keeps its frozen start and discloses the prune.
     assert_eq!(store.prune_requests(1).await.unwrap(), 2);
+    assert!(store.requests().await.unwrap().is_empty());
     let after_prune = analytics(&client, &base, &cookie).await;
-    assert_eq!(after_prune["requests"], 0, "{after_prune}");
-    let rolled: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM usage_hourly")
+    assert_eq!(after_prune["requests"], 2, "{after_prune}");
+    assert_eq!(after_prune["successful"], 2);
+    assert_eq!(after_prune["coverage"]["first_request_at"], first_at);
+    assert_eq!(after_prune["coverage"]["has_usage"], true);
+    assert!(
+        after_prune["coverage"]["details_pruned_through"]
+            .as_str()
+            .is_some(),
+        "{after_prune}"
+    );
+    let rolled_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM usage_hourly")
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(rolled, 0, "pruned hours stay in the rollup");
+    assert_eq!(rolled_after, rolled, "the pruned hours stay rolled");
 
-    // A cleared history empties the rollup with the requests.
+    // A full clear empties the rollup with the requests and resets the
+    // disclosures; only the dimension version stays.
     backdated(&pool, "fresh", key.id, "success", chrono::Utc::now()).await;
-    assert_eq!(analytics(&client, &base, &cookie).await["requests"], 1);
-    store.clear_requests(None).await.unwrap();
+    assert_eq!(analytics(&client, &base, &cookie).await["requests"], 3);
+    store.clear_requests(None, false).await.unwrap();
     let cleared = analytics(&client, &base, &cookie).await;
     assert_eq!(cleared["requests"], 0, "{cleared}");
+    assert_eq!(cleared["coverage"]["has_usage"], false);
+    assert_eq!(cleared["coverage"]["first_request_at"], Value::Null);
+    assert_eq!(cleared["coverage"]["details_pruned_through"], Value::Null);
     let rolled: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM usage_hourly")
         .fetch_one(&pool)
         .await
         .unwrap();
     assert_eq!(rolled, 0);
-    let meta: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM usage_rollup_meta")
+    let meta: Vec<String> = sqlx::query_scalar("SELECT key FROM usage_rollup_meta ORDER BY key")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(meta, vec!["dims_version".to_string()]);
+}
+
+/// Seeds a multi-day history with every status shape the dimensions filter:
+/// cancelled and failed rows, legacy empty-model rows resolved by their
+/// serving attempt, failover legs, two routes, two agents and two keys.
+async fn prune_fixture(
+    pool: &sqlx::SqlitePool,
+    keys: &[i64],
+    providers: &[i64],
+) -> chrono::DateTime<chrono::Utc> {
+    let start = (chrono::Utc::now() - chrono::Duration::days(3))
+        .duration_trunc(chrono::Duration::hours(1))
+        .unwrap();
+    let statuses = ["success", "failed", "cancelled", "no_route"];
+    let agents = ["agent-a", "agent-b", ""];
+    let mut seq = 0usize;
+    for day in 0..2i64 {
+        for hour in [1i64, 5, 11, 17, 23] {
+            for variant in 0..3usize {
+                seq += 1;
+                let created = start
+                    + chrono::Duration::days(day)
+                    + chrono::Duration::hours(hour)
+                    + chrono::Duration::minutes(variant as i64 * 7);
+                let status = statuses[seq % statuses.len()];
+                let key = keys[seq % keys.len()];
+                let legacy = seq.is_multiple_of(5);
+                let model = ["m0", "m1"][seq % 2];
+                let id = format!("p-{seq}");
+                let agent = agents[seq % agents.len()];
+                sqlx::query(
+                    "INSERT INTO requests (id, client_key_id, protocol, model, status, input_tokens, output_tokens, cost_micros, latency_ms, created_at, route, priced, first_byte_ms, user_agent) VALUES (?, ?, 'openai', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(&id)
+                .bind(key)
+                .bind(if legacy { "" } else { model })
+                .bind(status)
+                .bind(100 + seq as i64)
+                .bind(10 + seq as i64)
+                .bind(500 + seq as i64 * 13)
+                .bind(50 + seq as i64)
+                .bind(created.to_rfc3339())
+                .bind(if seq.is_multiple_of(2) { "r1" } else { "r2" })
+                .bind(if seq.is_multiple_of(4) { 0i64 } else { 1i64 })
+                .bind(if status == "success" { Some(20 + seq as i64) } else { None })
+                .bind(if agent.is_empty() { None } else { Some(agent) })
+                .execute(pool)
+                .await
+                .unwrap();
+                if status == "no_route" {
+                    continue;
+                }
+                let provider = providers[seq % providers.len()];
+                let attempt_status = if status == "success" && seq.is_multiple_of(3) {
+                    "retry"
+                } else if status == "success" {
+                    "success"
+                } else {
+                    "failed"
+                };
+                sqlx::query(
+                    "INSERT INTO attempts (request_id, provider_id, model, status, latency_ms, created_at) VALUES (?, ?, ?, ?, 15, ?)",
+                )
+                .bind(&id)
+                .bind(provider)
+                .bind(model)
+                .bind(attempt_status)
+                .bind(created.to_rfc3339())
+                .execute(pool)
+                .await
+                .unwrap();
+                if attempt_status == "retry" {
+                    sqlx::query(
+                        "INSERT INTO attempts (request_id, provider_id, model, status, latency_ms, created_at) VALUES (?, ?, ?, 'success', 25, ?)",
+                    )
+                    .bind(&id)
+                    .bind(providers[(seq + 1) % providers.len()])
+                    .bind(model)
+                    .bind(created.to_rfc3339())
+                    .execute(pool)
+                    .await
+                    .unwrap();
+                }
+            }
+        }
+    }
+    start
+}
+
+async fn read_json(client: &reqwest::Client, base: &str, cookie: &str, path: &str) -> Value {
+    client
+        .get(format!("{base}{path}"))
+        .header("cookie", cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_details_prune_keeps_every_dimension_statistics_exact() {
+    let (base, client, store, path, _directory, _server, _state) = harness().await;
+    let cookie = bootstrap_and_login(&client, &base).await;
+    let mut keys = Vec::new();
+    for name in ["prune-a", "prune-b"] {
+        keys.push(store.create_client_key(key_input(name)).await.unwrap().id);
+    }
+    let mut providers = Vec::new();
+    for name in ["prune-p1", "prune-p2"] {
+        providers.push(
+            store
+                .create_provider(
+                    NewProvider {
+                        name: name.into(),
+                        protocol: ProviderProtocol::OpenAI,
+                        endpoint: "http://127.0.0.1:9/v1".into(),
+                        models: vec!["m0".into(), "m1".into()],
+                        plugin_id: None,
+                        mode: "single".into(),
+                        rewrite: Default::default(),
+                    },
+                    "upstream-secret",
+                    &[],
+                    &KeyStore::testing(),
+                )
+                .await
+                .unwrap()
+                .id,
+        );
+    }
+    let pool = sqlite_pool(&path).await;
+    let start = prune_fixture(&pool, &keys, &providers).await;
+    while store.maintain_usage_rollup_step().await.unwrap() {}
+
+    // The statistics before the prune, read through the rollup.
+    let stats_paths = [
+        "/api/v1/analytics?period=all",
+        "/api/v1/usage?period=all&group_by=key",
+        "/api/v1/usage?period=all&group_by=model",
+        "/api/v1/usage?period=all&group_by=upstream_model",
+        "/api/v1/usage?period=all&group_by=provider",
+        "/api/v1/usage?period=all&group_by=client",
+        "/api/v1/usage?period=all&group_by=route",
+        "/api/v1/usage/series?period=all&group_by=key",
+        "/api/v1/usage/series?period=all&group_by=client",
+        "/api/v1/usage/series?period=all&group_by=route",
+    ];
+    let mut before = Vec::new();
+    for path in stats_paths {
+        before.push(read_json(&client, &base, &cookie, path).await);
+    }
+    let key_scope = format!("/api/v1/analytics?period=all&key_id={}", keys[0]);
+    let key_usage = format!("/api/v1/usage?period=all&group_by=key&key_id={}", keys[0]);
+    let key_series = format!(
+        "/api/v1/usage/series?period=all&group_by=key&key_id={}",
+        keys[0]
+    );
+    let key_before = read_json(&client, &base, &cookie, &key_scope).await;
+    let key_usage_before = read_json(&client, &base, &cookie, &key_usage).await;
+    let key_series_before = read_json(&client, &base, &cookie, &key_series).await;
+    assert!(key_before["requests"].as_i64().unwrap() > 0);
+    assert!(
+        !key_before["by_model"].as_array().unwrap().is_empty(),
+        "the key has a model breakdown before the prune"
+    );
+
+    // Prune every detail (all rows are older than a day, all terminal).
+    let deleted = store.prune_requests(1).await.unwrap();
+    assert!(deleted > 0);
+    let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM requests")
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(meta, 0);
+    assert_eq!(remaining, 0);
+
+    // Every unscoped statistic is byte-for-byte the pre-prune answer. Two
+    // sections are raw and change on purpose: the analytics coverage gains
+    // the prune disclosure, and the key rows' nested model breakdowns empty.
+    for (path, expected) in stats_paths.iter().zip(&before) {
+        let mut after = read_json(&client, &base, &cookie, path).await;
+        let mut expected = expected.clone();
+        if path.contains("/analytics") {
+            let after_coverage = after["coverage"].clone();
+            let expected_coverage = expected["coverage"].clone();
+            assert_eq!(
+                after_coverage["first_request_at"],
+                expected_coverage["first_request_at"]
+            );
+            assert_eq!(after_coverage["has_usage"], true);
+            assert!(after_coverage["details_pruned_through"].as_str().is_some());
+            assert_eq!(expected_coverage["details_pruned_through"], Value::Null);
+            after.as_object_mut().unwrap().remove("coverage");
+            expected.as_object_mut().unwrap().remove("coverage");
+        }
+        if *path == "/api/v1/usage?period=all&group_by=key" {
+            let after_groups = after["groups"].as_array_mut().unwrap();
+            let expected_groups = expected["groups"].as_array_mut().unwrap();
+            assert_eq!(after_groups.len(), expected_groups.len());
+            for (after_group, expected_group) in
+                after_groups.iter_mut().zip(expected_groups.iter_mut())
+            {
+                let after_models = after_group["models"].clone();
+                let expected_models = expected_group["models"].clone();
+                assert!(!expected_models.as_array().unwrap().is_empty());
+                assert!(after_models.as_array().unwrap().is_empty());
+                after_group.as_object_mut().unwrap().remove("models");
+                expected_group.as_object_mut().unwrap().remove("models");
+            }
+        }
+        assert_eq!(after, expected, "{path}");
+    }
+    // The key-scoped totals/series survive; the raw breakdowns read empty.
+    let key_after = read_json(&client, &base, &cookie, &key_scope).await;
+    for field in [
+        "requests",
+        "successful",
+        "failed",
+        "cancelled",
+        "input_tokens",
+        "output_tokens",
+        "cost_micros",
+        "series",
+    ] {
+        assert_eq!(key_after[field], key_before[field], "key {field}");
+    }
+    assert!(key_after["by_model"].as_array().unwrap().is_empty());
+    assert!(key_after["by_provider"].as_array().unwrap().is_empty());
+    assert!(key_after["by_route"].as_array().unwrap().is_empty());
+    let key_usage_after = read_json(&client, &base, &cookie, &key_usage).await;
+    assert_eq!(key_usage_after["totals"], key_usage_before["totals"]);
+    assert_eq!(
+        key_usage_after["groups"][0]["requests"],
+        key_usage_before["groups"][0]["requests"]
+    );
+    assert!(
+        key_usage_after["groups"][0]["models"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "the nested model breakdown is raw and reads empty after the prune"
+    );
+    let key_series_after = read_json(&client, &base, &cookie, &key_series).await;
+    assert_eq!(key_series_after["series"], key_series_before["series"]);
+
+    // Coverage keeps its frozen start (the fixture's first row sits one hour
+    // into the first day) and discloses the prune.
+    let coverage = &key_after["coverage"];
+    assert_eq!(coverage["has_usage"], true);
+    assert_eq!(
+        coverage["first_request_at"].as_str().unwrap(),
+        (start + chrono::Duration::hours(1)).to_rfc3339()
+    );
+    assert!(coverage["details_pruned_through"].as_str().is_some());
+
+    // A second prune freezes nothing new: a row that arrives later inside the
+    // window is rolled, pruned and counted, but the frozen start and the
+    // disclosure watermark stay.
+    let newer = chrono::Utc::now() - chrono::Duration::days(2);
+    backdated(&pool, "late-row", keys[0], "success", newer).await;
+    sqlx::query("INSERT OR IGNORE INTO usage_hourly_dirty (hour) VALUES (?)")
+        .bind(newer.format("%Y-%m-%dT%H:00:00Z").to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let before_second = read_json(&client, &base, &cookie, "/api/v1/analytics?period=all").await;
+    assert_eq!(
+        before_second["requests"].as_i64().unwrap(),
+        before[0]["requests"].as_i64().unwrap() + 1
+    );
+    assert_eq!(store.prune_requests(1).await.unwrap(), 1);
+    let after_second = read_json(&client, &base, &cookie, "/api/v1/analytics?period=all").await;
+    assert_eq!(after_second["requests"], before_second["requests"]);
+    assert_eq!(
+        after_second["coverage"]["first_request_at"],
+        before_second["coverage"]["first_request_at"]
+    );
+    assert_eq!(
+        after_second["coverage"]["details_pruned_through"],
+        before_second["coverage"]["details_pruned_through"]
+    );
+}
+
+#[tokio::test]
+async fn stats_retention_trims_the_rollup_while_the_details_stay() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("stats-retention.db");
+    let store = Store::connect(&path).await.unwrap();
+    let pool = sqlite_pool(&path).await;
+    let key = store
+        .create_client_key(key_input("stats"))
+        .await
+        .unwrap()
+        .id;
+    let now = chrono::Utc::now();
+    for (id, age) in [("s1", 3i64), ("s2", 2), ("s3", 2)] {
+        backdated(&pool, id, key, "success", now - chrono::Duration::days(age)).await;
+    }
+    store
+        .set_setting("stats_retention_days", &json!(1))
+        .await
+        .unwrap();
+    while store.maintain_usage_rollup_step().await.unwrap() {}
+    let events = sepia_gateway::events::Events::new();
+    // No details prune (body retention unset), only the statistics trim.
+    assert_eq!(store.enforce_retention(&events).await.unwrap(), 0);
+    let details: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM requests")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(details, 3, "the details outlive the statistics");
+    let floor = (now - chrono::Duration::days(1))
+        .duration_trunc(chrono::Duration::hours(1))
+        .unwrap();
+    let floor_key = floor.format("%Y-%m-%dT%H:00:00Z").to_string();
+    let below: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM usage_hourly WHERE hour < ?")
+        .bind(&floor_key)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(below, 0, "the rolled statistics below the floor went");
+    // Reads stay exact: below the advanced watermark the raw rows serve.
+    let usage = store
+        .usage_for("all", "model", None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(usage["totals"]["requests"], 3);
+    let history: String =
+        sqlx::query_scalar("SELECT value FROM usage_rollup_meta WHERE key = 'history_through'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(history, floor_key);
+    // The background walk never re-rolls the trimmed hours.
+    while store.maintain_usage_rollup_step().await.unwrap() {}
+    let below: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM usage_hourly WHERE hour < ?")
+        .bind(&floor_key)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(below, 0, "the walk respects the stats floor");
+    let usage = store
+        .usage_for("all", "model", None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(usage["totals"]["requests"], 3);
+}
+
+#[tokio::test]
+async fn the_new_dimensions_match_their_raw_definitions() {
+    use std::collections::BTreeMap;
+
+    let (base, client, store, path, _directory, _server, _state) = harness().await;
+    let cookie = bootstrap_and_login(&client, &base).await;
+    let mut keys = Vec::new();
+    for name in ["dim-a", "dim-b"] {
+        keys.push(store.create_client_key(key_input(name)).await.unwrap().id);
+    }
+    let mut providers = Vec::new();
+    for name in ["dim-p1", "dim-p2"] {
+        providers.push(
+            store
+                .create_provider(
+                    NewProvider {
+                        name: name.into(),
+                        protocol: ProviderProtocol::OpenAI,
+                        endpoint: "http://127.0.0.1:9/v1".into(),
+                        models: vec!["m0".into(), "m1".into()],
+                        plugin_id: None,
+                        mode: "single".into(),
+                        rewrite: Default::default(),
+                    },
+                    "upstream-secret",
+                    &[],
+                    &KeyStore::testing(),
+                )
+                .await
+                .unwrap()
+                .id,
+        );
+    }
+    let pool = sqlite_pool(&path).await;
+    prune_fixture(&pool, &keys, &providers).await;
+    while store.maintain_usage_rollup_step().await.unwrap() {}
+    for dimension in ["client", "route_usage", "key_all"] {
+        let rolled: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM usage_hourly WHERE dimension = ?")
+                .bind(dimension)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(rolled > 0, "{dimension} is rolled");
+    }
+
+    // client: non-cancelled terminal requests grouped by the raw agent.
+    let rows: Vec<(Option<String>, String)> = sqlx::query_as(
+        "SELECT user_agent, status FROM requests WHERE status != 'cancelled' AND status NOT IN ('pending', 'routing')",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let mut expected_clients: BTreeMap<String, i64> = BTreeMap::new();
+    for (agent, _) in &rows {
+        *expected_clients
+            .entry(agent.clone().unwrap_or_default())
+            .or_default() += 1;
+    }
+    let wire = read_json(
+        &client,
+        &base,
+        &cookie,
+        "/api/v1/usage?period=all&group_by=client",
+    )
+    .await;
+    let wire_clients: BTreeMap<String, i64> = wire["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|group| {
+            (
+                group["client"].as_str().unwrap().to_string(),
+                group["requests"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(wire_clients, expected_clients);
+    assert_eq!(
+        wire["totals"]["requests"].as_i64().unwrap() as usize,
+        rows.len()
+    );
+
+    // route: non-cancelled terminal requests with a non-empty route.
+    let mut expected_routes: BTreeMap<String, i64> = BTreeMap::new();
+    let route_rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT route FROM requests WHERE route IS NOT NULL AND route != '' AND status != 'cancelled' AND status NOT IN ('pending', 'routing')",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    for (route,) in &route_rows {
+        *expected_routes.entry(route.clone()).or_default() += 1;
+    }
+    let wire = read_json(
+        &client,
+        &base,
+        &cookie,
+        "/api/v1/usage?period=all&group_by=route",
+    )
+    .await;
+    let wire_routes: BTreeMap<String, i64> = wire["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|group| {
+            (
+                group["route"].as_str().unwrap().to_string(),
+                group["requests"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(wire_routes, expected_routes);
+
+    // key_all: the key-scoped analytics totals count EVERY status.
+    for key in &keys {
+        let (requests, cancelled): (i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END), 0) FROM requests WHERE client_key_id = ?",
+        )
+        .bind(key)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let wire = read_json(
+            &client,
+            &base,
+            &cookie,
+            &format!("/api/v1/analytics?period=all&key_id={key}"),
+        )
+        .await;
+        assert_eq!(wire["requests"].as_i64().unwrap(), requests, "key {key}");
+        assert_eq!(wire["cancelled"].as_i64().unwrap(), cancelled);
+        if *key == keys[0] {
+            assert!(cancelled > 0, "the fixture counts cancelled rows");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_dims_version_upgrade_resets_the_rollup_and_rewalks_the_history() {
+    let (base, client, store, path, _directory, _server, _state) = harness().await;
+    let cookie = bootstrap_and_login(&client, &base).await;
+    let key = store
+        .create_client_key(key_input("upgrade"))
+        .await
+        .unwrap()
+        .id;
+    let pool = sqlite_pool(&path).await;
+    let two_days_ago = chrono::Utc::now() - chrono::Duration::days(2);
+    backdated(&pool, "u1", key, "success", two_days_ago).await;
+    backdated(
+        &pool,
+        "u2",
+        key,
+        "success",
+        two_days_ago + chrono::Duration::hours(3),
+    )
+    .await;
+    sqlx::query("UPDATE requests SET user_agent = 'agent-x' WHERE id = 'u1'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    while store.maintain_usage_rollup_step().await.unwrap() {}
+    let version: String =
+        sqlx::query_scalar("SELECT value FROM usage_rollup_meta WHERE key = 'dims_version'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(version, "2");
+
+    // The state an older build leaves: rows without the new dimensions and
+    // an older version stamp.
+    sqlx::query("DELETE FROM usage_hourly WHERE dimension IN ('client', 'route_usage', 'key_all')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE usage_rollup_meta SET value = '1' WHERE key = 'dims_version'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // The first read resets the rollup once and answers exactly from raw.
+    let totals = analytics(&client, &base, &cookie).await;
+    assert_eq!(totals["requests"], 2, "{totals}");
+    let version: String =
+        sqlx::query_scalar("SELECT value FROM usage_rollup_meta WHERE key = 'dims_version'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(version, "2");
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM usage_hourly")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0, "the upgrade cleared the stale rows");
+
+    // The background walk rebuilds every dimension.
+    while store.maintain_usage_rollup_step().await.unwrap() {}
+    let clients: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM usage_hourly WHERE dimension = 'client'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(clients > 0, "the new dimensions are rolled again");
+    let totals = analytics(&client, &base, &cookie).await;
+    assert_eq!(totals["requests"], 2, "{totals}");
+    let wire = read_json(
+        &client,
+        &base,
+        &cookie,
+        "/api/v1/usage?period=all&group_by=client",
+    )
+    .await;
+    assert_eq!(wire["totals"]["requests"], 2);
 }
 
 #[tokio::test]
@@ -1218,7 +1816,9 @@ async fn backfill_commits_one_hour_and_its_watermark_per_step() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(counts, (0, 0));
+    // The dimension-version upgrade committed before the interrupted walk
+    // step; the step's own rows and watermarks rolled back together.
+    assert_eq!(counts, (1, 0));
     sqlx::query("DROP TRIGGER interrupt_walk")
         .execute(&pool)
         .await

@@ -316,6 +316,38 @@ async fn replica_mirrors_primary_configuration_and_serves_with_its_own_key() {
     assert!(link["sync_error"].is_null(), "{link}");
     assert!(link["last_sync_version"].as_i64().unwrap() >= 1);
 
+    // Each side shows the other's state: the primary sees the replica's
+    // build and applied configuration version (reported on every request)
+    // and counts it online; the replica saw the primary answer and knows
+    // the build it runs.
+    let primary_site = primary.get("/api/v1/site").await;
+    let pairing = &primary_site["pairings"][0];
+    assert_eq!(pairing["name"], "office");
+    assert_eq!(pairing["online"], true, "{pairing}");
+    assert_eq!(
+        pairing["replica_version"],
+        sepia_gateway::self_update::CURRENT_VERSION
+    );
+    assert_eq!(
+        pairing["sync_version"], primary_site["config_version"],
+        "{pairing}"
+    );
+    assert!(!pairing["last_seen_at"].is_null());
+    assert_eq!(pairing["behind"], false, "{pairing}");
+    assert_eq!(pairing["outdated"], false, "{pairing}");
+    assert_eq!(primary_site["replicas"]["total"], 1);
+    assert_eq!(primary_site["replicas"]["online"], 1);
+    assert_eq!(primary_site["replicas"]["behind"], 0);
+    let replica_site = replica.get("/api/v1/site").await;
+    let seen = &replica_site["link"];
+    assert_eq!(seen["contact_state"], "online", "{seen}");
+    assert!(!seen["last_contact_at"].is_null(), "{seen}");
+    assert_eq!(
+        seen["primary_version"],
+        sepia_gateway::self_update::CURRENT_VERSION
+    );
+    assert!(seen["last_sync_error"].is_null(), "{seen}");
+
     // The configuration landed on the replica.
     let providers = replica.store.providers().await.unwrap();
     assert_eq!(providers.len(), 1);
@@ -740,6 +772,11 @@ async fn requests_served_by_the_replica_are_backfilled_with_their_quota() {
     let attempts = primary.store.attempts(&served_id).await.unwrap();
     assert_eq!(attempts.len(), 1);
     assert_eq!(attempts[0].provider_id, Some(provider_id));
+    assert_eq!(
+        attempts[0].protocol.as_deref(),
+        Some("openai"),
+        "the backfill carries the serving leg's protocol (issue #537)"
+    );
 
     // The quota the replica charged now counts on the primary's key.
     let usage = primary.get("/api/v1/keys/usage?period=30 days").await;
@@ -835,6 +872,7 @@ async fn a_successful_backfill_notifies_requests_and_analytics_once() {
             provider_id: None,
             provider_key_id: None,
             model: "gpt-a",
+            protocol: None,
             status: "success",
             error: None,
             input_tokens: 2,
@@ -1162,6 +1200,7 @@ async fn a_refused_request_does_not_stop_the_upload_and_only_attempted_failures_
             provider_id: Some(provider_id),
             provider_key_id: None,
             model: "gpt-a",
+            protocol: None,
             status: "failed",
             error: Some("upstream HTTP 503 Service Unavailable (chat)"),
             input_tokens: 0,

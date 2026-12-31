@@ -817,6 +817,9 @@ export function OverviewView({
           <span>{t('avgFirstByte')} {firstByte}</span>
         </span>
         {keyFilter !== null && <span className="ov-footnote-note">{t('dashKeyFilteredNote')}</span>}
+        {stats?.coverage?.details_pruned_through && (
+          <span className="ov-footnote-note">{t('detailsPrunedNote')}</span>
+        )}
       </footer>
       {receiptOpen && receipt && (
         <ReceiptBoundary message={t('dashReceiptLoadFailed')} onNotify={onNotify} onClose={() => setReceiptOpen(false)}>

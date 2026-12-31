@@ -16,6 +16,8 @@ pub struct ProviderKeyReplacement {
     pub secret: String,
 }
 
+pub(crate) const PROVIDER_KEY_CONFLICT: &str = "provider key disappeared during replacement";
+
 pub struct ProviderEndpointSave {
     /// Missing: legacy positional reconciliation; null: new row; value: retain id.
     pub id: Option<Option<i64>>,
@@ -1367,14 +1369,27 @@ impl Store {
             .find(|route| route.id == id))
     }
     pub async fn providers(&self) -> Result<Vec<Provider>, String> {
-        let rows = sqlx::query("SELECT p.id, p.name, p.protocol, p.endpoint, p.group_id, p.enabled, p.plugin_id, p.headers, p.param_replace, p.prompt_replace, p.param_defaults, p.proxy_pool_id, COUNT(k.id) key_count FROM providers p LEFT JOIN provider_keys k ON k.provider_id = p.id AND k.disabled = 0 WHERE p.deleting_at IS NULL GROUP BY p.id ORDER BY p.id").fetch_all(&self.pool).await.map_err(|e| e.to_string())?;
+        let mut connection = self
+            .pool
+            .read_connection()
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut tx = connection.begin_read().await.map_err(|e| e.to_string())?;
+        let providers = Self::providers_tx(&mut tx).await?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(providers)
+    }
+    pub(crate) async fn providers_tx(
+        tx: &mut crate::database::DatabaseTransaction<'_>,
+    ) -> Result<Vec<Provider>, String> {
+        let rows = sqlx::query("SELECT p.id, p.name, p.protocol, p.endpoint, p.group_id, p.enabled, p.plugin_id, p.headers, p.param_replace, p.prompt_replace, p.param_defaults, p.proxy_pool_id, COUNT(k.id) key_count FROM providers p LEFT JOIN provider_keys k ON k.provider_id = p.id AND k.disabled = 0 WHERE p.deleting_at IS NULL GROUP BY p.id ORDER BY p.id").fetch_all(&mut *tx).await.map_err(|e| e.to_string())?;
         // Every provider's models in one read, grouped by provider in model
         // order, instead of one read per provider.
         let mut models: HashMap<i64, Vec<String>> = HashMap::with_capacity(rows.len());
         for row in sqlx::query(
             "SELECT provider_id, model FROM provider_models ORDER BY provider_id, model",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await
         .map_err(|e| e.to_string())?
         {
@@ -1487,8 +1502,13 @@ impl Store {
             .unwrap_or_else(|| Self::default_provider_monitor(provider_id)))
     }
     pub async fn provider_monitors(&self) -> Result<Vec<ProviderMonitor>, String> {
+        Self::provider_monitors_on(&self.pool).await
+    }
+    pub(crate) async fn provider_monitors_on<'c>(
+        db: impl sqlx::Executor<'c, Database = sqlx::Any>,
+    ) -> Result<Vec<ProviderMonitor>, String> {
         sqlx::query("SELECT provider_id, enabled, interval_seconds, timeout_seconds, failure_threshold, recovery_threshold, status, consecutive_failures, consecutive_successes, last_checked_at, last_success_at, last_error, last_latency_ms FROM provider_monitor ORDER BY provider_id")
-            .fetch_all(&self.pool)
+            .fetch_all(db)
             .await
             .map(|rows| rows.iter().map(Self::provider_monitor_from_row).collect())
             .map_err(|e| e.to_string())
@@ -2054,8 +2074,12 @@ impl Store {
                 return Err("duplicate provider key on this address".into());
             }
             let (nonce, ciphertext) = key_store.encrypt(secret)?;
-            sqlx::query("UPDATE provider_keys SET nonce = ?, ciphertext = ? WHERE provider_id = ? AND id = ?")
+            let result = sqlx::query("UPDATE provider_keys SET nonce = ?, ciphertext = ? WHERE provider_id = ? AND id = ?")
                 .bind(nonce).bind(ciphertext).bind(id).bind(change.key_id).execute(&mut tx).await.map_err(|e| e.to_string())?;
+            // A direct key delete can race the bulk read on server databases.
+            if result.rows_affected() != 1 {
+                return Err(PROVIDER_KEY_CONFLICT.into());
+            }
             if let Some((_, _, existing)) = stored
                 .iter_mut()
                 .find(|(key_id, _, _)| *key_id == change.key_id)
@@ -2461,8 +2485,13 @@ impl Store {
 
     /// Every provider's enabled keys by provider id, each list in key order.
     pub async fn provider_keys_map(&self) -> Result<HashMap<i64, Vec<ProviderKeyInfo>>, String> {
+        Self::provider_keys_map_on(&self.pool).await
+    }
+    async fn provider_keys_map_on<'c>(
+        db: impl sqlx::Executor<'c, Database = sqlx::Any>,
+    ) -> Result<HashMap<i64, Vec<ProviderKeyInfo>>, String> {
         let rows = sqlx::query("SELECT provider_id, id, models, endpoint_id FROM provider_keys WHERE disabled = 0 ORDER BY provider_id, id")
-            .fetch_all(&self.pool)
+            .fetch_all(db)
             .await
             .map_err(|e| e.to_string())?;
         let mut keys: HashMap<i64, Vec<ProviderKeyInfo>> = HashMap::new();
@@ -2484,8 +2513,13 @@ impl Store {
 
     /// Every provider's channel mode by provider id.
     pub async fn provider_modes(&self) -> Result<HashMap<i64, String>, String> {
+        Self::provider_modes_on(&self.pool).await
+    }
+    async fn provider_modes_on<'c>(
+        db: impl sqlx::Executor<'c, Database = sqlx::Any>,
+    ) -> Result<HashMap<i64, String>, String> {
         sqlx::query("SELECT id, mode FROM providers")
-            .fetch_all(&self.pool)
+            .fetch_all(db)
             .await
             .map(|rows| {
                 rows.iter()
@@ -2499,8 +2533,13 @@ impl Store {
     pub async fn provider_endpoints_map(
         &self,
     ) -> Result<HashMap<i64, Vec<ProviderEndpoint>>, String> {
+        Self::provider_endpoints_map_on(&self.pool).await
+    }
+    async fn provider_endpoints_map_on<'c>(
+        db: impl sqlx::Executor<'c, Database = sqlx::Any>,
+    ) -> Result<HashMap<i64, Vec<ProviderEndpoint>>, String> {
         let rows = sqlx::query("SELECT provider_id, id, endpoint FROM provider_endpoints ORDER BY provider_id, position, id")
-            .fetch_all(&self.pool)
+            .fetch_all(db)
             .await
             .map_err(|e| e.to_string())?;
         let mut endpoints: HashMap<i64, Vec<ProviderEndpoint>> = HashMap::new();
@@ -2521,13 +2560,19 @@ impl Store {
     pub async fn provider_model_sync_states(
         &self,
     ) -> Result<HashMap<i64, (bool, Option<String>, String)>, String> {
+        self.provider_model_sync_states_on(&self.pool).await
+    }
+    async fn provider_model_sync_states_on<'c>(
+        &self,
+        db: impl sqlx::Executor<'c, Database = sqlx::Any>,
+    ) -> Result<HashMap<i64, (bool, Option<String>, String)>, String> {
         // SQLx Any cannot decode MySQL TINYINT(1). Keep the alias for normalize_row.
         let rows = sqlx::query(if self.pool.kind() == crate::database::DatabaseKind::MySql {
             "SELECT provider_id, CAST(enabled AS SIGNED) AS enabled, last_attempt_at, last_error FROM provider_model_sync"
         } else {
             "SELECT provider_id, enabled, last_attempt_at, last_error FROM provider_model_sync"
         })
-        .fetch_all(&self.pool)
+        .fetch_all(db)
         .await
         .map_err(|error| error.to_string())?;
         Ok(rows
@@ -2545,15 +2590,44 @@ impl Store {
             .collect())
     }
 
-    /// [`Self::provider_list_details`] in one call: one read per table.
+    /// Read all list fields from the same committed version, still once per table.
+    pub(crate) async fn provider_list(
+        &self,
+    ) -> Result<(Vec<Provider>, ProviderListDetails), String> {
+        let mut connection = self
+            .pool
+            .read_connection()
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut tx = connection.begin_read().await.map_err(|e| e.to_string())?;
+        let providers = Self::providers_tx(&mut tx).await?;
+        let details = self.provider_list_details_tx(&mut tx).await?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok((providers, details))
+    }
+
     pub async fn provider_list_details(&self) -> Result<ProviderListDetails, String> {
+        let mut connection = self
+            .pool
+            .read_connection()
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut tx = connection.begin_read().await.map_err(|e| e.to_string())?;
+        let details = self.provider_list_details_tx(&mut tx).await?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(details)
+    }
+
+    async fn provider_list_details_tx(
+        &self,
+        tx: &mut crate::database::DatabaseTransaction<'_>,
+    ) -> Result<ProviderListDetails, String> {
         Ok(ProviderListDetails {
-            keys: self.provider_keys_map().await?,
-            modes: self.provider_modes().await?,
-            endpoints: self.provider_endpoints_map().await?,
-            sync_states: self.provider_model_sync_states().await?,
-            monitors: self
-                .provider_monitors()
+            keys: Self::provider_keys_map_on(&mut *tx).await?,
+            modes: Self::provider_modes_on(&mut *tx).await?,
+            endpoints: Self::provider_endpoints_map_on(&mut *tx).await?,
+            sync_states: self.provider_model_sync_states_on(&mut *tx).await?,
+            monitors: Self::provider_monitors_on(&mut *tx)
                 .await?
                 .into_iter()
                 .map(|monitor| (monitor.provider_id, monitor))
@@ -3061,10 +3135,15 @@ impl Store {
     }
 
     pub async fn model_prices(&self) -> Result<Vec<(i64, String, i64, i64, i64, i64)>, String> {
+        Self::model_prices_on(&self.pool).await
+    }
+    pub(crate) async fn model_prices_on<'c>(
+        db: impl sqlx::Executor<'c, Database = sqlx::Any>,
+    ) -> Result<Vec<(i64, String, i64, i64, i64, i64)>, String> {
         // Same configured-price gate as billing (`quota::PRICED_GATE`): both
         // prices > 0. Input-only sync fills stay display-only in the catalog.
         let rows = sqlx::query(&format!("SELECT provider_id, model, input_price_micros, output_price_micros, cache_read_price_micros, cache_write_price_micros FROM provider_models WHERE {}", crate::quota::PRICED_GATE))
-            .fetch_all(&self.pool)
+            .fetch_all(db)
             .await
             .map_err(|e| e.to_string())?;
         Ok(rows
@@ -3441,16 +3520,29 @@ impl Store {
         Ok(())
     }
     pub async fn routes(&self) -> Result<Vec<Route>, String> {
+        let mut connection = self
+            .pool
+            .read_connection()
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut tx = connection.begin_read().await.map_err(|e| e.to_string())?;
+        let routes = Self::routes_tx(&mut tx).await?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(routes)
+    }
+    pub(crate) async fn routes_tx(
+        tx: &mut crate::database::DatabaseTransaction<'_>,
+    ) -> Result<Vec<Route>, String> {
         let rows = sqlx::query(
             "SELECT id, slug, name, description, patterns, is_default, list_members, enabled, strategy, max_attempts, headers, param_replace, prompt_replace, param_defaults FROM routes ORDER BY position",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
         let mut routes = Vec::new();
         for row in rows {
             let id = row.get("id");
-            let candidate_rows = sqlx::query("SELECT provider_id, model, weight FROM route_candidates WHERE route_id = ? ORDER BY position").bind(id).fetch_all(&self.pool).await.map_err(|e| e.to_string())?;
+            let candidate_rows = sqlx::query("SELECT provider_id, model, weight FROM route_candidates WHERE route_id = ? ORDER BY position").bind(id).fetch_all(&mut *tx).await.map_err(|e| e.to_string())?;
             let candidates = candidate_rows
                 .iter()
                 .map(|r| (r.get("provider_id"), r.get("model")))
@@ -3598,7 +3690,9 @@ impl Store {
                 }
             })?;
         if let Some(policy) = options.policy {
-            Self::set_client_policy_tx(&mut tx, id, policy).await?;
+            Self::set_client_policy_tx(&mut tx, id, policy)
+                .await
+                .map_err(|e| e.to_string())?;
         }
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(id)
@@ -3732,7 +3826,9 @@ impl Store {
             .await
             .map_err(|e| e.to_string())?;
         if let Some(policy) = options.policy {
-            Self::set_client_policy_tx(&mut transaction, id, policy).await?;
+            Self::set_client_policy_tx(&mut transaction, id, policy)
+                .await
+                .map_err(|e| e.to_string())?;
         }
         if let Some(enabled) = options.enabled {
             sqlx::query("UPDATE client_keys SET enabled = ? WHERE id = ?")

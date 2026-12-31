@@ -29,6 +29,8 @@ const RECONCILE_TIMEOUT: Duration = Duration::from_secs(55);
 /// Resolve result while a detached archive download is running or was just
 /// started: reconcile must report `downloading`, not an error.
 const DOWNLOAD_PENDING: &str = "sing-box download in progress";
+const FIRST_DOWNLOAD_RETRY: Duration = Duration::from_secs(30);
+const MAX_DOWNLOAD_RETRY: Duration = Duration::from_secs(300);
 /// Interrupted transfer leftovers (`.download-*`/`.staged-*`) younger than
 /// this are left alone; anything older belongs to no live download.
 const STALE_DOWNLOAD_AFTER: Duration = Duration::from_secs(5 * 60);
@@ -43,6 +45,12 @@ pub struct TunnelStatus {
     pub error: String,
     pub entries: i64,
     pub ready: i64,
+}
+
+struct DownloadFailure {
+    retry_at: Instant,
+    delay: Duration,
+    message: String,
 }
 
 #[derive(Default)]
@@ -81,6 +89,11 @@ struct SupervisorState {
     /// the transfer is bounded only by the per-chunk idle limit and the size
     /// cap, never by the 5 s reconcile cadence or its total budget.
     download: Option<tokio::task::JoinHandle<()>>,
+    /// The task can publish its result before its handle reports completion.
+    /// Keep the handle for shutdown and serialization until it actually exits.
+    download_published: bool,
+    /// Independent of the console label: idle and manual paths can replace it.
+    download_failure: Option<DownloadFailure>,
     /// Terminal flag set by `shutdown()`: once true no reconcile may ever
     /// spawn again (self-update exec/exit does not run destructors, so a
     /// post-shutdown respawn would orphan sing-box holding the inlet ports).
@@ -109,6 +122,10 @@ pub struct TunnelSupervisor {
     release_timeout: Duration,
     #[cfg(test)]
     before_probe: Arc<crate::job_test::Pause>,
+    #[cfg(test)]
+    before_download_cleanup: Arc<crate::job_test::Pause>,
+    #[cfg(test)]
+    after_download_publish: Arc<crate::job_test::Pause>,
 }
 
 impl Default for TunnelSupervisor {
@@ -122,6 +139,10 @@ impl Default for TunnelSupervisor {
             release_timeout: Duration::from_secs(10),
             #[cfg(test)]
             before_probe: Default::default(),
+            #[cfg(test)]
+            before_download_cleanup: Default::default(),
+            #[cfg(test)]
+            after_download_publish: Default::default(),
         }
     }
 }
@@ -146,9 +167,7 @@ impl TunnelSupervisor {
     }
 
     fn set_status(&self, state: &str, error: &str) {
-        let mut inner = self.inner.lock().unwrap();
-        inner.status.state = state.into();
-        inner.status.error = error.into();
+        self.inner.lock().unwrap().set_status(state, error);
     }
 
     /// Reconcile once: desired inlets vs the running child. Called by the
@@ -309,12 +328,12 @@ impl TunnelSupervisor {
                 // The old child runs a spec/binary that no longer resolves:
                 // stop it instead of letting it serve (and keep decrypted
                 // credentials in memory) until the next successful resolve.
+                #[cfg(test)]
+                self.before_download_cleanup.wait().await;
                 self.clear_inlets(proxies, data_directory).await;
-                // A download in flight is progress, not a failure: the next
-                // reconcile finds the installed binary and spawns the child.
-                if message == DOWNLOAD_PENDING {
-                    self.set_status("downloading", "");
-                } else {
+                // resolve_binary publishes progress before spawning the download.
+                // Its result may already have arrived while clearing the inlets.
+                if message != DOWNLOAD_PENDING {
                     self.set_status("error", &message);
                 }
                 return;
@@ -531,6 +550,10 @@ impl TunnelSupervisor {
     pub async fn resume_after_handoff(&self, failure: Option<String>) {
         {
             let mut inner = self.inner.lock().unwrap();
+            // An explicit handoff resume wakes the sweep for an immediate try.
+            if inner.handoff_paused {
+                inner.download_failure = None;
+            }
             inner.handoff_paused = false;
             if let Some(message) = failure {
                 inner.handoff_error = message.clone();
@@ -639,16 +662,17 @@ impl TunnelSupervisor {
         configured_path: &str,
         data_directory: &Path,
     ) -> Result<PathBuf, String> {
-        if !configured_path.is_empty() {
-            let path = PathBuf::from(configured_path);
-            if path.is_file() {
-                return Ok(path);
-            }
-            return Err(format!("sing_box_path does not exist: {configured_path}"));
-        }
-        let path = default_binary_path(data_directory);
+        let path = if configured_path.is_empty() {
+            default_binary_path(data_directory)
+        } else {
+            PathBuf::from(configured_path)
+        };
         if path.is_file() {
+            self.inner.lock().unwrap().download_failure = None;
             return Ok(path);
+        }
+        if !configured_path.is_empty() {
+            return Err(format!("sing_box_path does not exist: {configured_path}"));
         }
         // Never sweep under a running download: its own temp files must stay.
         if !self.downloading() {
@@ -662,25 +686,58 @@ impl TunnelSupervisor {
         {
             let mut inner = self.inner.lock().unwrap();
             if inner.download_running() {
+                // Returning from idle or a configured path reuses the transfer.
+                // Restore progress only while its result is still pending.
+                if !inner.download_published {
+                    inner.set_status("downloading", "");
+                }
                 return Err(DOWNLOAD_PENDING.into());
             }
             if inner.shutting_down || inner.handoff_paused {
                 return Err("sing-box download deferred: gateway is stopping".into());
             }
+            if let Some(failure) = &inner.download_failure
+                && Instant::now() < failure.retry_at
+            {
+                return Err(failure.message.clone());
+            }
             // The task reports its own outcome; claim the slot and the status
             // under the same lock so the task can never publish over a stale
             // "idle"/"error" label set after it started.
-            inner.status.state = "downloading".into();
-            inner.status.error.clear();
+            inner.download_published = false;
+            inner.set_status("downloading", "");
             let supervisor = self.clone();
             let directory = data_directory.to_path_buf();
             let destination = path.clone();
             inner.download = Some(tokio::spawn(async move {
-                match download_binary(&supervisor, &directory, &destination).await {
-                    // The binary is installed; the next reconcile spawns it.
-                    Ok(()) => supervisor.set_status("downloading", ""),
-                    Err(message) => supervisor.set_status("error", &message),
+                let result = download_binary(&supervisor, &directory, &destination).await;
+                {
+                    let mut inner = supervisor.inner.lock().unwrap();
+                    inner.download_published = true;
+                    match result {
+                        // The binary is installed; the next reconcile spawns it.
+                        Ok(()) => {
+                            inner.download_failure = None;
+                            inner.set_status("downloading", "");
+                        }
+                        Err(message) => {
+                            let delay = inner
+                                .download_failure
+                                .as_ref()
+                                .map_or(FIRST_DOWNLOAD_RETRY, |failure| {
+                                    (failure.delay * 2).min(MAX_DOWNLOAD_RETRY)
+                                });
+                            inner.set_status("error", &message);
+                            inner.download_failure = Some(DownloadFailure {
+                                retry_at: Instant::now() + delay,
+                                delay,
+                                message,
+                            });
+                        }
+                    }
                 }
+                #[cfg(test)]
+                supervisor.after_download_publish.wait().await;
             }));
         }
         Err(DOWNLOAD_PENDING.into())
@@ -693,6 +750,11 @@ impl TunnelSupervisor {
 }
 
 impl SupervisorState {
+    fn set_status(&mut self, state: &str, error: &str) {
+        self.status.state = state.into();
+        self.status.error = error.into();
+    }
+
     /// "A download is running": the handle exists and its task has not
     /// finished. A finished handle stays until the next download replaces it.
     fn download_running(&self) -> bool {
@@ -1187,6 +1249,116 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn reconcile_backs_off_failed_download_until_retry_or_local_install() {
+        use axum::{Router, http::StatusCode, routing::get};
+        let directory = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let supervisor = TunnelSupervisor {
+            release_api: format!("http://{}/", listener.local_addr().unwrap()).into(),
+            ..shared()
+        };
+        let router = Router::new().route("/", get(|| async { StatusCode::SERVICE_UNAVAILABLE }));
+        let server = tokio::spawn(axum::serve(listener, router).into_future());
+        let resolve = || supervisor.resolve_binary("", directory.path());
+        let advance = |seconds| async move {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(seconds)).await;
+            tokio::time::resume();
+        };
+        for delay in [30, 60, 120, 240, 300, 300] {
+            assert_eq!(resolve().await.unwrap_err(), DOWNLOAD_PENDING);
+            wait_for_download(&supervisor, Duration::from_secs(2)).await;
+            let failure = supervisor.status().error;
+            assert!(failure.contains("HTTP 503"));
+            advance(delay - RECONCILE_SECONDS).await;
+            assert_eq!(resolve().await.unwrap_err(), failure);
+            assert_eq!(supervisor.status().state, "error");
+            assert!(supervisor.inner.lock().unwrap().download.is_none());
+            advance(RECONCILE_SECONDS).await;
+        }
+        assert_eq!(resolve().await.unwrap_err(), DOWNLOAD_PENDING);
+        wait_for_download(&supervisor, Duration::from_secs(2)).await;
+        let binary = default_binary_path(directory.path());
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        std::fs::write(&binary, b"installed locally").unwrap();
+        assert_eq!(resolve().await.unwrap(), binary);
+        std::fs::rename(&binary, directory.path().join("moved-aside")).unwrap();
+        assert_eq!(resolve().await.unwrap_err(), DOWNLOAD_PENDING);
+        wait_for_download(&supervisor, Duration::from_secs(2)).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn reenabled_tunnel_reports_the_download_still_in_progress() {
+        check_download_reuse("proxy_pool_enabled", json!(false), "idle", json!(true)).await;
+    }
+
+    #[tokio::test]
+    async fn clearing_missing_binary_path_restores_download_progress() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("missing");
+        check_download_reuse("sing_box_path", json!(missing), "error", json!("")).await;
+    }
+
+    #[tokio::test]
+    async fn clearing_running_binary_path_restores_download_progress() {
+        let Ok(configured) = std::env::var("SEPIA_TEST_SING_BOX") else {
+            eprintln!("skipping running binary-path test: set SEPIA_TEST_SING_BOX");
+            return;
+        };
+        check_download_reuse("sing_box_path", json!(configured), "running", json!("")).await;
+    }
+
+    async fn check_download_reuse(key: &str, changed: Value, expected: &str, original: Value) {
+        use crate::job_test::{bounded, source};
+        let (url, mut requests) = source().await;
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&directory.path().join("tunnel.db"))
+            .await
+            .unwrap();
+        let keys = crate::KeyStore::testing();
+        let proxies = crate::proxy::ProxyRuntime::shared();
+        let supervisor = TunnelSupervisor {
+            release_api: url.into(),
+            ..shared()
+        };
+        start_snapshot(&store, &keys, &supervisor, &proxies).await;
+        let reconcile = || supervisor.reconcile(&store, &keys, &proxies, directory.path());
+        bounded(reconcile()).await;
+        let response = bounded(requests.recv()).await.unwrap();
+        for (value, state) in [(changed, expected), (original, "downloading")] {
+            store.set_setting(key, &value).await.unwrap();
+            bounded(reconcile()).await;
+            assert!(supervisor.downloading());
+            assert_eq!(supervisor.child_is_running(), state == "running");
+            let status = supervisor.status();
+            assert_eq!(status.state, state);
+            if state == "error" {
+                assert!(status.error.starts_with("sing_box_path does not exist:"));
+            } else {
+                assert!(status.error.is_empty());
+            }
+        }
+        assert!(proxies.tunnel_ready().is_empty());
+
+        // The same handle is still unfinished after publication. A refresh
+        // in this window must not turn the reported failure back into progress.
+        let (published, resume) = supervisor.after_download_publish.arm();
+        response.send("{}").unwrap();
+        bounded(published).await.unwrap();
+        assert!(supervisor.downloading());
+        assert_eq!(supervisor.status().error, "sing-box release has no version");
+        bounded(reconcile()).await;
+        assert_eq!(supervisor.status().state, "error");
+        resume.send(()).unwrap();
+        wait_for_download(&supervisor, Duration::from_secs(2)).await;
+        assert!(requests.try_recv().is_err());
+        assert_eq!(supervisor.status().error, "sing-box release has no version");
+    }
+
+    #[tokio::test]
     async fn stalled_release_body_allows_drain_handoff_and_retry() {
         check_stalled_release(true).await;
     }
@@ -1295,11 +1467,22 @@ mod tests {
                 .await
                 .unwrap();
         };
-        timeout(limit, async { tokio::join!(reconcile(), retry) })
-            .await
-            .unwrap();
-        wait_for_download(&supervisor, limit).await;
-        assert!(supervisor.status().error.contains("HTTP 503"));
+        // A fast failure can be published while reconcile is still cleaning
+        // up the previous inlets. Force that order instead of racing the OS.
+        let (cleaning, resume) = supervisor.before_download_cleanup.arm();
+        timeout(limit, async {
+            tokio::join!(reconcile(), async {
+                cleaning.await.unwrap();
+                retry.await;
+                wait_for_download(&supervisor, limit).await;
+                assert!(supervisor.status().error.contains("HTTP 503"));
+                resume.send(()).unwrap();
+            });
+        })
+        .await
+        .unwrap();
+        let reported = supervisor.status().error;
+        assert!(reported.contains("HTTP 503"), "retry result: {reported:?}");
     }
 
     /// Waits for the supervisor's detached download task to finish.
@@ -2199,6 +2382,24 @@ mod tests {
         assert!(supervisor.inner.lock().unwrap().child.is_none());
     }
 
+    fn spawn_sleeper() -> Child {
+        #[cfg(windows)]
+        let mut command = Command::new("ping");
+        #[cfg(windows)]
+        command
+            .args(["-n", "60", "127.0.0.1"])
+            .creation_flags(0x0800_0000);
+        #[cfg(not(windows))]
+        let mut command = Command::new("sleep");
+        #[cfg(not(windows))]
+        command.arg("60");
+        command
+            .stdout(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("the tunnel supervisor test needs a live child")
+    }
+
     /// The N2 guard: a child parked in `stopping` (a kill whose exit was not
     /// confirmed) must never be spawned over. stop_child takes `child` before
     /// `stopping`, so parking a live child in EACH slot reproduces the
@@ -2246,25 +2447,8 @@ mod tests {
         // it quickly, and leaves the `stopping` child parked — exactly the
         // timed-out-kill state. The guard must then refuse to spawn, report the
         // wedge, clear the ready set and write no config.
-        let spawn_sleeper = || {
-            let mut command = Command::new("cmd");
-            command
-                .args(["/C", "ping -n 30 127.0.0.1 >NUL"])
-                .kill_on_drop(true);
-            #[cfg(windows)]
-            {
-                command.creation_flags(0x0800_0000);
-            }
-            command.spawn()
-        };
-        let Ok(stopping_child) = spawn_sleeper() else {
-            eprintln!("skipping stopping-guard test: cmd unavailable");
-            return;
-        };
-        let Ok(running_child) = spawn_sleeper() else {
-            eprintln!("skipping stopping-guard test: cmd unavailable");
-            return;
-        };
+        let stopping_child = spawn_sleeper();
+        let running_child = spawn_sleeper();
         {
             let mut inner = supervisor.inner.lock().unwrap();
             inner.stopping = Some(stopping_child);
@@ -2438,19 +2622,7 @@ mod tests {
             .unwrap();
         // Use a live child to distinguish keeping the same process from
         // merely keeping a stale ready set.
-        #[cfg(windows)]
-        let child = Command::new("ping")
-            .args(["-n", "60", "127.0.0.1"])
-            .stdout(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        #[cfg(not(windows))]
-        let child = Command::new("sleep")
-            .arg("60")
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
+        let child = spawn_sleeper();
         let pid = child.id().unwrap();
         let ready = HashSet::from([(entry.id, entry.local_port.unwrap())]);
         {

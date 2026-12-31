@@ -136,6 +136,7 @@ pub struct SyncJob {
 #[derive(Default)]
 struct JobProgress {
     phase: &'static str,
+    writing: bool,
     keys: Vec<KeyProgress>,
 }
 
@@ -175,6 +176,7 @@ impl SyncJob {
             started_at: chrono::Utc::now().to_rfc3339(),
             progress: Mutex::new(JobProgress {
                 phase: "running",
+                writing: false,
                 keys: Vec::new(),
             }),
             cancel: watch::channel(false).0,
@@ -239,9 +241,27 @@ impl SyncJob {
         }
     }
 
-    pub fn cancel(&self) {
-        // `send_replace` records the flag even when no probe is waiting on it.
+    /// Accept cancellation while the job is still discovering models. Once
+    /// catalog application has begun, the caller must observe the final result.
+    pub fn try_cancel(&self) -> bool {
+        let progress = self.progress.lock().unwrap();
+        if progress.phase != "running" || progress.writing || *self.cancel.borrow() {
+            return false;
+        }
         self.cancel.send_replace(true);
+        true
+    }
+
+    /// Claims the one transition from discovery to catalog application.
+    /// Cancellation and writing are mutually exclusive.
+    fn try_begin_write(&self) -> bool {
+        let mut progress = self.progress.lock().unwrap();
+        if progress.phase != "running" || progress.writing || *self.cancel.borrow() {
+            return false;
+        }
+        progress.writing = true;
+        progress.phase = "writing";
+        true
     }
 
     /// Resolves once the job has been cancelled.
@@ -546,6 +566,28 @@ async fn run_job(
     if !job.is_cancelled() {
         let discoveries = discover_keys(state, job, &provider, probes).await;
         if !job.is_cancelled() {
+            if !job.try_begin_write() {
+                if job.is_cancelled() {
+                    job.mark_unfinished_cancelled();
+                    let cancelled = SyncStatus::Cancelled.stored_text();
+                    let _ = state
+                        .store
+                        .finish_provider_model_sync(job.provider_id, Some(&cancelled))
+                        .await;
+                    job.end("cancelled", Err(cancelled));
+                } else {
+                    let message = "model sync could not enter catalog write phase".to_string();
+                    let _ = state
+                        .store
+                        .finish_provider_model_sync(
+                            job.provider_id,
+                            Some(&SyncStatus::Failed.stored_text()),
+                        )
+                        .await;
+                    job.end("done", Err(message));
+                }
+                return;
+            }
             let outcome = complete_sync(state, job.provider_id, discoveries, expected_config).await;
             job.end("done", outcome);
             return;
@@ -797,6 +839,14 @@ mod tests {
         assert!(snapshot.result.is_none() && snapshot.error.is_none());
         assert!(job.is_running());
         assert!(super::ModelSyncJobs::default().running(7).is_none());
+        assert!(job.try_cancel());
+        assert!(!job.try_cancel());
+
+        let writing = super::SyncJob::new(9);
+        writing.plan([1]);
+        assert!(writing.try_begin_write());
+        assert_eq!(writing.snapshot().phase, "writing");
+        assert!(!writing.try_cancel());
 
         job.set_key(1, "answered", 4, None);
         job.set_key(
@@ -842,5 +892,29 @@ mod tests {
             snapshot.result.as_ref().map(|result| result.models.len()),
             Some(1)
         );
+    }
+
+    #[test]
+    fn cancellation_and_catalog_write_have_one_winner() {
+        let job = super::SyncJob::new(7);
+        job.plan([1]);
+        let start = std::sync::Barrier::new(3);
+        let (cancelled, writing) = std::thread::scope(|scope| {
+            let cancel_job = job.clone();
+            let write_job = job.clone();
+            let cancel_start = &start;
+            let write_start = &start;
+            let cancel = scope.spawn(move || {
+                cancel_start.wait();
+                cancel_job.try_cancel()
+            });
+            let write = scope.spawn(move || {
+                write_start.wait();
+                write_job.try_begin_write()
+            });
+            start.wait();
+            (cancel.join().unwrap(), write.join().unwrap())
+        });
+        assert_ne!(cancelled, writing);
     }
 }

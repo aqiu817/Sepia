@@ -23,6 +23,18 @@ pub enum Protocol {
     #[serde(rename = "openai-responses")]
     OpenAIResponses,
 }
+impl Protocol {
+    /// Wire id of the protocol, identical to its serde name; the request log
+    /// records it on each attempt so the console can name the serving leg.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenAI => "openai",
+            Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
+            Self::OpenAIResponses => "openai-responses",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

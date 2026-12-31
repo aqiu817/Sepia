@@ -38,38 +38,54 @@ pub struct ModelQuota {
     pub tpm: i64,
 }
 
-pub(crate) const CLIENT_KEY_NOT_FOUND: &str = "client key not found";
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum PolicyWriteError {
+    #[error("client key not found")]
+    MissingKey,
+    #[error("{0}")]
+    Invalid(&'static str),
+    #[error("client key policy storage failed")]
+    Storage(#[from] sqlx::Error),
+    #[error("client key policy encoding failed")]
+    Encoding(#[from] serde_json::Error),
+}
+
 impl Store {
     pub async fn set_client_policy(
         &self,
         key_id: i64,
         policy: &ClientPolicy,
     ) -> Result<(), String> {
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
+        self.set_client_policy_checked(key_id, policy)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) async fn set_client_policy_checked(
+        &self,
+        key_id: i64,
+        policy: &ClientPolicy,
+    ) -> Result<(), PolicyWriteError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         Self::set_client_policy_tx(&mut tx, key_id, policy).await?;
-        tx.commit().await.map_err(|e| e.to_string())
+        tx.commit().await?;
+        Ok(())
     }
 
     pub(crate) async fn set_client_policy_tx(
         tx: &mut crate::database::DatabaseTransaction<'_>,
         key_id: i64,
         policy: &ClientPolicy,
-    ) -> Result<(), String> {
-        let exists = sqlx::query("SELECT id FROM client_keys WHERE id = ? AND deleting_at IS NULL")
+    ) -> Result<(), PolicyWriteError> {
+        // This transaction holds the same write reservation as both deletion stages.
+        sqlx::query("SELECT id FROM client_keys WHERE id = ? AND deleting_at IS NULL")
             .bind(key_id)
             .fetch_optional(&mut *tx)
-            .await
-            .map_err(|error| error.to_string())?;
-        if exists.is_none() {
-            return Err(CLIENT_KEY_NOT_FOUND.into());
-        }
+            .await?
+            .ok_or(PolicyWriteError::MissingKey)?;
         for network in &policy.ip_whitelist {
             if network.parse::<IpAddr>().is_err() && ipnet::IpNet::from_str(network).is_err() {
-                return Err("invalid IP whitelist".into());
+                return Err(PolicyWriteError::Invalid("invalid IP whitelist"));
             }
         }
         for id in &policy.model_groups {
@@ -79,10 +95,9 @@ impl Store {
             let exists = sqlx::query("SELECT id FROM model_groups WHERE id = ?")
                 .bind(id)
                 .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| e.to_string())?;
+                .await?;
             if exists.is_none() {
-                return Err("model group not found".into());
+                return Err(PolicyWriteError::Invalid("model group not found"));
             }
         }
         if policy
@@ -90,9 +105,19 @@ impl Store {
             .values()
             .any(|quota| quota.rpm < 0 || quota.tpm < 0)
         {
-            return Err("model quotas must be non-negative (0 = unlimited)".into());
+            return Err(PolicyWriteError::Invalid(
+                "model quotas must be non-negative (0 = unlimited)",
+            ));
         }
-        sqlx::query("INSERT INTO client_key_policies (client_key_id, ip_whitelist, model_quotas, allowed_groups, excluded_providers, model_groups) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(client_key_id) DO UPDATE SET ip_whitelist = excluded.ip_whitelist, model_quotas = excluded.model_quotas, allowed_groups = excluded.allowed_groups, excluded_providers = excluded.excluded_providers, model_groups = excluded.model_groups").bind(key_id).bind(serde_json::to_string(&policy.ip_whitelist).map_err(|e| e.to_string())?).bind(serde_json::to_string(&policy.model_quotas).map_err(|e| e.to_string())?).bind(serde_json::to_string(&policy.allowed_groups).map_err(|e| e.to_string())?).bind(serde_json::to_string(&policy.excluded_providers).map_err(|e| e.to_string())?).bind(serde_json::to_string(&policy.model_groups).map_err(|e| e.to_string())?).execute(&mut *tx).await.map_err(|e| e.to_string())?;
+        sqlx::query("INSERT INTO client_key_policies (client_key_id, ip_whitelist, model_quotas, allowed_groups, excluded_providers, model_groups) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(client_key_id) DO UPDATE SET ip_whitelist = excluded.ip_whitelist, model_quotas = excluded.model_quotas, allowed_groups = excluded.allowed_groups, excluded_providers = excluded.excluded_providers, model_groups = excluded.model_groups")
+            .bind(key_id)
+            .bind(serde_json::to_string(&policy.ip_whitelist)?)
+            .bind(serde_json::to_string(&policy.model_quotas)?)
+            .bind(serde_json::to_string(&policy.allowed_groups)?)
+            .bind(serde_json::to_string(&policy.excluded_providers)?)
+            .bind(serde_json::to_string(&policy.model_groups)?)
+            .execute(&mut *tx)
+            .await?;
         Ok(())
     }
     pub async fn client_policy(&self, key_id: i64) -> Result<ClientPolicy, String> {
@@ -155,6 +180,14 @@ impl Store {
             .collect()
     }
     pub async fn set_group(&self, id: &str, name: &str, description: &str) -> Result<(), String> {
+        self.upsert_channel_group(id, name, Some(description)).await
+    }
+    pub(crate) async fn upsert_channel_group(
+        &self,
+        id: &str,
+        name: &str,
+        description: Option<&str>,
+    ) -> Result<(), String> {
         let id = id.trim();
         if id.is_empty() {
             return Err("channel group id required".into());
@@ -163,14 +196,27 @@ impl Store {
         if name.is_empty() {
             return Err("channel group name required".into());
         }
-        let description = description.trim();
+        let description = description.map(str::trim);
         let mut tx = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|e| e.to_string())?;
         Self::ensure_unique_channel_group_name_tx(&mut tx, id, name).await?;
-        sqlx::query("INSERT INTO channel_groups (id, name, description) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, description = excluded.description").bind(id).bind(name).bind(description).execute(&mut tx).await.map_err(|e| e.to_string())?;
+        // An omitted description defaults to empty only on insert. On conflict
+        // keep the value at write time, including a concurrent writer's edit.
+        sqlx::query(
+            "INSERT INTO channel_groups (id, name, description) VALUES (?, ?, ?) \
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, \
+             description = COALESCE(?, channel_groups.description)",
+        )
+        .bind(id)
+        .bind(name)
+        .bind(description.unwrap_or_default())
+        .bind(description)
+        .execute(&mut tx)
+        .await
+        .map_err(|e| e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(())
     }
@@ -401,13 +447,23 @@ impl Store {
         description: &str,
         members: &[String],
     ) -> Result<ModelGroup, String> {
+        self.patch_model_group(id, name, Some(description), members)
+            .await
+    }
+    pub(crate) async fn patch_model_group(
+        &self,
+        id: i64,
+        name: &str,
+        description: Option<&str>,
+        members: &[String],
+    ) -> Result<ModelGroup, String> {
         if id == ALL_ROUTES_GROUP_ID {
             return Err("built-in model group cannot be edited".into());
         }
         Self::validate_model_group(name, members)?;
-        let result = sqlx::query("UPDATE model_groups SET name = ?, description = ?, members = ?, updated_at = datetime('now') WHERE id = ?")
+        let result = sqlx::query("UPDATE model_groups SET name = ?, description = COALESCE(?, description), members = ?, updated_at = datetime('now') WHERE id = ?")
             .bind(name.trim())
-            .bind(description.trim())
+            .bind(description.map(str::trim))
             .bind(serde_json::to_string(members).map_err(|e| e.to_string())?)
             .bind(id)
             .execute(&self.pool)

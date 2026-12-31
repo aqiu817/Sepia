@@ -305,6 +305,28 @@ async fn check_reports_a_newer_release_from_the_configured_source() {
     assert_eq!(body["platform_supported"], true);
     assert_eq!(body["release_notes"], "self-update test release");
     assert_eq!(body["published_at"], "2026-11-19T00:00:00Z");
+
+    // The same lookup feeds the topbar hint, which every signed-in role
+    // reads without contacting the release source again.
+    let denied_hint = reqwest::Client::new()
+        .get(format!("http://{address}/api/v1/update/hint"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_hint.status(), 401);
+    let hint: Value = reqwest::Client::new()
+        .get(format!("http://{address}/api/v1/update/hint"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hint["refreshing"], false, "fresh from the check above");
+    assert_eq!(hint["hint"]["latest_version"], version);
+    assert_eq!(hint["hint"]["update_available"], true);
+    assert_eq!(hint["hint"]["error"], Value::Null);
 }
 
 #[tokio::test]
@@ -316,10 +338,17 @@ async fn stage_release_verifies_checksum_and_stages_binary_and_frontend() {
     let parsed = self_update::parse_release(&release.body(&base)).unwrap();
     let directory = tempfile::tempdir().unwrap();
     let client = reqwest::Client::new();
-    self_update::stage_release(&client, directory.path(), &parsed, &Default::default())
-        .await
-        .0
-        .unwrap();
+    self_update::stage_release(
+        &client,
+        directory.path(),
+        &parsed,
+        &Default::default(),
+        &Default::default(),
+        &[],
+    )
+    .await
+    .0
+    .unwrap();
     let binary = staged_binary_path(directory.path(), &version);
     assert_eq!(std::fs::read(&binary).unwrap(), b"new binary");
     let marker = read_marker(directory.path()).unwrap();
@@ -341,6 +370,98 @@ async fn stage_release_verifies_checksum_and_stages_binary_and_frontend() {
     );
 }
 
+/// A route that answers nothing (a dead accelerator): the official URL
+/// behind it must still carry the download.
+async fn dead_route_server() -> SocketAddr {
+    serve(
+        Router::new()
+            .fallback(|| async { (axum::http::StatusCode::BAD_GATEWAY, "mirror is down") }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_dead_accelerator_route_fails_over_to_the_official_download() {
+    let version = newer_version();
+    let release = MockRelease::new(&version, b"new binary", b"<html>new</html>", None);
+    let source_address = mock_release_server(release.clone()).await;
+    let base = format!("http://{source_address}");
+    let parsed = self_update::parse_release(&release.body(&base)).unwrap();
+    let (archive_url, _, _) = self_update::release_asset_urls(&parsed).unwrap();
+    let dead = dead_route_server().await;
+    let directory = tempfile::tempdir().unwrap();
+    let (result, _) = self_update::stage_release(
+        &reqwest::Client::new(),
+        directory.path(),
+        &parsed,
+        &Default::default(),
+        &Default::default(),
+        &[format!("http://{dead}/{archive_url}")],
+    )
+    .await;
+    result.unwrap();
+    let binary = staged_binary_path(directory.path(), &version);
+    assert_eq!(std::fs::read(&binary).unwrap(), b"new binary");
+}
+
+#[tokio::test]
+async fn mirror_probe_measures_every_route_of_the_newest_release() {
+    let version = newer_version();
+    let release = MockRelease::new(&version, b"binary", b"<html>", None);
+    let source_address = mock_release_server(release).await;
+    let directory = tempfile::tempdir().unwrap();
+    let (address, cookie) = gateway(directory.path()).await;
+    let _guard = ENV_LOCK.lock().await;
+    unsafe {
+        std::env::set_var(
+            "SEPIA_UPDATE_SOURCE",
+            format!("http://{source_address}/latest"),
+        )
+    };
+    let denied = reqwest::Client::new()
+        .post(format!("http://{address}/api/v1/update/mirrors/probe"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), 401);
+    let body: Value = reqwest::Client::new()
+        .post(format!("http://{address}/api/v1/update/mirrors/probe"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let results = body["results"].as_array().unwrap();
+    // Accelerators proxy GitHub only: this source hosts its own archive, so
+    // the built-in mirrors are neither probed nor reported.
+    assert_eq!(results.len(), 1, "{body}");
+    let official = &results[0];
+    assert!(official["mirror"].is_null(), "{official}");
+    assert_eq!(
+        official["url"],
+        format!(
+            "http://{source_address}/download/{}",
+            package_prefix(&version)
+        ) + ".tar.gz"
+    );
+    assert!(
+        official["bytes_per_second"].as_f64().unwrap() > 0.0,
+        "{official}"
+    );
+    assert!(official["error"].is_null(), "{official}");
+    // A failing or missing source is reported, never a 500.
+    unsafe { std::env::set_var("SEPIA_UPDATE_SOURCE", "http://127.0.0.1:9/latest") };
+    let failed = reqwest::Client::new()
+        .post(format!("http://{address}/api/v1/update/mirrors/probe"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(failed.status(), 502);
+}
+
 #[tokio::test]
 async fn staging_a_second_release_replaces_the_marker() {
     // The second in-app update used to fail on Windows because publishing the
@@ -354,10 +475,17 @@ async fn staging_a_second_release_replaces_the_marker() {
         let source_address = mock_release_server(release.clone()).await;
         let base = format!("http://{source_address}");
         let parsed = self_update::parse_release(&release.body(&base)).unwrap();
-        self_update::stage_release(&client, directory.path(), &parsed, &Default::default())
-            .await
-            .0
-            .unwrap();
+        self_update::stage_release(
+            &client,
+            directory.path(),
+            &parsed,
+            &Default::default(),
+            &Default::default(),
+            &[],
+        )
+        .await
+        .0
+        .unwrap();
         let marker = read_marker(directory.path()).unwrap();
         assert_eq!(marker.version, version.to_string());
     }
@@ -378,10 +506,17 @@ async fn stage_release_rejects_a_checksum_mismatch_without_staging() {
     let parsed = self_update::parse_release(&release.body(&base)).unwrap();
     let directory = tempfile::tempdir().unwrap();
     let client = reqwest::Client::new();
-    let error = self_update::stage_release(&client, directory.path(), &parsed, &Default::default())
-        .await
-        .0
-        .unwrap_err();
+    let error = self_update::stage_release(
+        &client,
+        directory.path(),
+        &parsed,
+        &Default::default(),
+        &Default::default(),
+        &[],
+    )
+    .await
+    .0
+    .unwrap_err();
     assert!(error.contains("SHA256 mismatch"), "{error}");
     assert!(read_marker(directory.path()).is_none());
     assert!(!staged_binary_path(directory.path(), &version).exists());
@@ -402,10 +537,17 @@ async fn staging_the_same_version_again_preserves_the_complete_previous_update()
     let original_address = mock_release_server(original.clone()).await;
     let base = format!("http://{original_address}");
     let parsed = self_update::parse_release(&original.body(&base)).unwrap();
-    self_update::stage_release(&client, directory.path(), &parsed, &Default::default())
-        .await
-        .0
-        .unwrap();
+    self_update::stage_release(
+        &client,
+        directory.path(),
+        &parsed,
+        &Default::default(),
+        &Default::default(),
+        &[],
+    )
+    .await
+    .0
+    .unwrap();
     let first_marker = read_marker(directory.path()).unwrap();
     let first_directory =
         updates_directory(directory.path()).join(first_marker.directory.as_ref().unwrap());
@@ -423,10 +565,17 @@ async fn staging_the_same_version_again_preserves_the_complete_previous_update()
     let incomplete_address = mock_release_server(incomplete.clone()).await;
     let base = format!("http://{incomplete_address}");
     let parsed = self_update::parse_release(&incomplete.body(&base)).unwrap();
-    let error = self_update::stage_release(&client, directory.path(), &parsed, &Default::default())
-        .await
-        .0
-        .unwrap_err();
+    let error = self_update::stage_release(
+        &client,
+        directory.path(),
+        &parsed,
+        &Default::default(),
+        &Default::default(),
+        &[],
+    )
+    .await
+    .0
+    .unwrap_err();
     assert!(error.contains("no frontend bundle"), "{error}");
     let unchanged_marker = read_marker(directory.path()).unwrap();
     assert_eq!(unchanged_marker.directory, first_marker.directory);
@@ -454,10 +603,17 @@ async fn staging_the_same_version_again_preserves_the_complete_previous_update()
     let retry_address = mock_release_server(retry.clone()).await;
     let base = format!("http://{retry_address}");
     let parsed = self_update::parse_release(&retry.body(&base)).unwrap();
-    self_update::stage_release(&client, directory.path(), &parsed, &Default::default())
-        .await
-        .0
-        .unwrap();
+    self_update::stage_release(
+        &client,
+        directory.path(),
+        &parsed,
+        &Default::default(),
+        &Default::default(),
+        &[],
+    )
+    .await
+    .0
+    .unwrap();
     let retried_marker = read_marker(directory.path()).unwrap();
     assert_ne!(retried_marker.directory, first_marker.directory);
     let (new_binary, new_frontend) = self_update::handoff_target(directory.path()).unwrap();
@@ -962,8 +1118,15 @@ async fn stage_release_keeps_a_reached_checksum_over_a_neutral_archive_verdict()
         .timeout(std::time::Duration::from_millis(500))
         .build()
         .unwrap();
-    let (result, health) =
-        self_update::stage_release(&client, directory.path(), &parsed, &Default::default()).await;
+    let (result, health) = self_update::stage_release(
+        &client,
+        directory.path(),
+        &parsed,
+        &Default::default(),
+        &Default::default(),
+        &[],
+    )
+    .await;
     assert!(result.is_err(), "the stalled archive must fail staging");
     assert_eq!(
         health,
@@ -1004,6 +1167,8 @@ async fn a_stalled_checksum_download_fails_within_the_idle_budget() {
         directory.path(),
         &parsed,
         &Default::default(),
+        &Default::default(),
+        &[],
     )
     .await;
     let message = result.expect_err("a stalled checksum must fail staging");

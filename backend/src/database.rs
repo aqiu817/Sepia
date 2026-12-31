@@ -117,6 +117,15 @@ impl DatabasePool {
         }))))
     }
 
+    /// Check out one session without taking sepia_write_lock.
+    pub(crate) async fn read_connection(&self) -> Result<ReadConnection, sqlx::Error> {
+        Ok(ReadConnection {
+            connection: self.pool.acquire().await?,
+            kind: self.kind,
+            starting: false,
+        })
+    }
+
     pub async fn begin(&self) -> Result<DatabaseTransaction<'_>, sqlx::Error> {
         let mut transaction = self.pool.begin().await?;
         if self.kind != DatabaseKind::Sqlite {
@@ -162,6 +171,52 @@ impl DatabasePool {
             transaction: self.pool.begin_with(statement).await?,
             kind: self.kind,
         })
+    }
+}
+
+pub(crate) struct ReadConnection {
+    connection: sqlx::pool::PoolConnection<Any>,
+    kind: DatabaseKind,
+    starting: bool,
+}
+
+impl ReadConnection {
+    pub(crate) async fn begin_read(&mut self) -> Result<DatabaseTransaction<'_>, sqlx::Error> {
+        use sqlx::Connection;
+
+        self.starting = true;
+        let mut transaction = if self.kind == DatabaseKind::MySql {
+            // No SESSION: only the next transaction overrides READ COMMITTED.
+            self.connection
+                .execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                .await?;
+            self.connection
+                .begin_with("START TRANSACTION READ ONLY")
+                .await?
+        } else {
+            // Plain BEGIN is deferred on SQLite and does not reserve the writer.
+            self.connection.begin().await?
+        };
+        if self.kind == DatabaseKind::Postgres {
+            transaction
+                .execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                .await?;
+        }
+        self.starting = false;
+        Ok(DatabaseTransaction {
+            transaction,
+            kind: self.kind,
+        })
+    }
+}
+
+impl Drop for ReadConnection {
+    fn drop(&mut self) {
+        // On cancellation or error during SET/BEGIN there may not yet be a
+        // SQLx transaction to roll back. Never recycle a half-configured session.
+        if self.starting {
+            self.connection.close_on_drop();
+        }
     }
 }
 
@@ -688,7 +743,60 @@ impl<'c> Executor<'c> for &'c mut DatabaseTransaction<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DatabaseKind, rewrite_mysql_sql, rewrite_postgres_placeholders};
+    use super::{DatabaseKind, DatabasePool, rewrite_mysql_sql, rewrite_postgres_placeholders};
+
+    #[tokio::test]
+    async fn sqlite_read_view_survives_a_concurrent_commit_without_blocking_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::Store::connect(&dir.path().join("view.db"))
+            .await
+            .unwrap();
+        let mut connection = store.pool.read_connection().await.unwrap();
+        let mut tx = connection.begin_read().await.unwrap();
+        let count = "SELECT COUNT(*) FROM workspace_settings";
+        let before: i64 = sqlx::query_scalar(count).fetch_one(&mut tx).await.unwrap();
+        sqlx::query("INSERT INTO workspace_settings (key, value) VALUES ('view_test', 'true')")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let during: i64 = sqlx::query_scalar(count).fetch_one(&mut tx).await.unwrap();
+        assert_eq!(during, before);
+        tx.commit().await.unwrap();
+        let mut next = connection.begin_read().await.unwrap();
+        let after: i64 = sqlx::query_scalar(count)
+            .fetch_one(&mut next)
+            .await
+            .unwrap();
+        assert_eq!(after, before + 1);
+        next.commit().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mysql_read_setup_error_discards_the_session() {
+        // Deliberately reject the MySQL setup statement on SQLite. This tests
+        // the lifetime of the checkout, not MySQL's isolation semantics.
+        super::install_drivers();
+        let pool = sqlx::any::AnyPoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::query("CREATE TEMP TABLE session_marker (id INTEGER)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let db = DatabasePool::new(pool, DatabaseKind::MySql);
+        let mut connection = db.read_connection().await.unwrap();
+        assert!(connection.begin_read().await.is_err());
+        drop(connection);
+        let recycled: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_temp_master WHERE name = 'session_marker'",
+        )
+        .fetch_one(db.raw())
+        .await
+        .unwrap();
+        assert_eq!(recycled, 0);
+    }
 
     #[test]
     fn database_kind_selects_the_supported_sqlx_url_schemes() {

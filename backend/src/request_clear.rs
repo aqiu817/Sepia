@@ -16,6 +16,9 @@ pub struct RequestClearSnapshot {
     pub deleted_rows: u64,
     /// Why the clear stopped, when the job ended failed.
     pub error: Option<String>,
+    /// Whether the clear keeps the hourly usage statistics (issue #34): the
+    /// details of the open current hour stay too.
+    pub keep_stats: bool,
 }
 
 struct Progress {
@@ -26,13 +29,15 @@ struct Progress {
 
 pub struct RequestClearJob {
     started_at: String,
+    keep_stats: bool,
     progress: Mutex<Progress>,
 }
 
 impl RequestClearJob {
-    fn new() -> Arc<Self> {
+    fn new(keep_stats: bool) -> Arc<Self> {
         Arc::new(Self {
             started_at: chrono::Utc::now().to_rfc3339(),
+            keep_stats,
             progress: Progress {
                 phase: "deleting",
                 deleted_rows: 0,
@@ -49,6 +54,7 @@ impl RequestClearJob {
             phase: progress.phase,
             deleted_rows: progress.deleted_rows,
             error: progress.error.clone(),
+            keep_stats: self.keep_stats,
         }
     }
 
@@ -96,17 +102,22 @@ impl RequestClearJobs {
 /// background. The job publishes `requests` and `analytics` when it ended
 /// done, so every open console re-reads the emptied log; a failed clear
 /// publishes nothing and keeps its reason.
-pub fn start_clear(state: &crate::server::AppState) -> Arc<RequestClearJob> {
+pub fn start_clear(state: &crate::server::AppState, keep_stats: bool) -> Arc<RequestClearJob> {
     if let Some(job) = state.request_clear_jobs.running() {
         return job;
     }
-    let job = state.request_clear_jobs.insert(RequestClearJob::new());
+    let job = state
+        .request_clear_jobs
+        .insert(RequestClearJob::new(keep_stats));
     let task_state = state.clone();
     let task_job = job.clone();
     let activity = state.maintenance().track();
     tokio::spawn(async move {
         let _activity = activity;
-        let outcome = task_state.store.clear_requests(Some(&task_job)).await;
+        let outcome = task_state
+            .store
+            .clear_requests(Some(&task_job), keep_stats)
+            .await;
         match outcome {
             Ok(()) => {
                 task_job.end("done", None);
@@ -126,11 +137,12 @@ mod tests {
     fn a_job_counts_the_deleted_rows_until_it_ends() {
         let jobs = RequestClearJobs::default();
         assert!(jobs.running().is_none());
-        let job = jobs.insert(RequestClearJob::new());
+        let job = jobs.insert(RequestClearJob::new(false));
         let snapshot = job.snapshot();
         assert_eq!(snapshot.phase, "deleting");
         assert_eq!(snapshot.deleted_rows, 0);
         assert!(snapshot.error.is_none());
+        assert!(!snapshot.keep_stats);
         assert!(jobs.running().is_some());
 
         job.add_deleted(100);
@@ -144,12 +156,13 @@ mod tests {
         assert!(jobs.running().is_none());
         assert!(jobs.get().is_some());
 
-        let failed = jobs.insert(RequestClearJob::new());
+        let failed = jobs.insert(RequestClearJob::new(true));
         failed.add_deleted(100);
         failed.end("failed", Some("database is locked".into()));
         let snapshot = jobs.get().unwrap().snapshot();
         assert_eq!(snapshot.phase, "failed");
         assert_eq!(snapshot.deleted_rows, 100);
         assert_eq!(snapshot.error.as_deref(), Some("database is locked"));
+        assert!(snapshot.keep_stats);
     }
 }

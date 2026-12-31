@@ -87,3 +87,36 @@ export type FingerprintRun = {
   created_at: string
 }
 
+const fingerprintAutoKey = 'sepia.fingerprint-auto.v1'
+
+/** Whether opening the fingerprint dialog starts a test at once. A
+ * browser-local interface preference, off by default; only the literal
+ * `true` enables it, and a blocked storage reads as off. */
+export function readFingerprintAutoTest(
+  storage: Pick<Storage, 'getItem'> | undefined = typeof localStorage === 'undefined'
+    ? undefined
+    : localStorage,
+): boolean {
+  if (!storage) return false
+  try {
+    return storage.getItem(fingerprintAutoKey) === 'true'
+  } catch {
+    return false
+  }
+}
+
+export function writeFingerprintAutoTest(
+  enabled: boolean,
+  storage: Pick<Storage, 'setItem'> | undefined = typeof localStorage === 'undefined'
+    ? undefined
+    : localStorage,
+): void {
+  if (!storage) return
+  try {
+    storage.setItem(fingerprintAutoKey, enabled ? 'true' : 'false')
+  } catch {
+    // A full or blocked storage must not break the dialog; the choice simply
+    // stays session-local.
+  }
+}
+

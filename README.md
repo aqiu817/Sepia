@@ -445,9 +445,11 @@ curl http://127.0.0.1:5000/v1/embeddings \
 - 10 个写工具包括 `create_provider`、`update_provider`、`create_route`、`update_route`、`delete_route`、`set_provider_enabled`、`set_route_enabled`、`set_model_price`、`set_normalize_rules`、`test_route`。`set_normalize_rules` 整体替换模型名归一化规则（路由前缀/功能后缀/显式映射），写入前按控制台同一契约整套校验（保护 token、上下文尺寸、非法正则、不稳定/冲突映射一律拒绝）。正则用 Rust 引擎，不支持环视/反向引用。只读密钥的工具列表不含写工具，越权调用返回工具级错误而不断开会话。工具不提供上游密钥、客户端密钥明文、插件 secret 或订阅完整 URL。
 - 每个 HTTP 请求都重新鉴权：密钥禁用、撤销 MCP 授权或关闭总开关立即生效，已有会话不会延长授权。
 - MCP 读权限覆盖全网关，包括其他密钥的名称、IP、审计摘要和已记录的对话正文。只给信任的密钥开启。
-- 每次调用写入审计（参数摘要自动脱敏密钥类字段），随请求历史保留期一起清理。
+- `list_client_keys` 只返回调用密钥自身的完整策略，其他密钥仅列出 ID、名称和启用状态。`list_proxy_pools` 只列池信息和隧道汇总状态。`list_plugins` 的 `config` 固定为 `{}`（`config_redacted: true`），请用 `config_present` 判断是否已保存非空配置。
+- `get_settings` 不返回控制台专属设置、隐私白名单或自定义检测规则。服务商和路由列表用 `rewrite_redacted` 标出隐藏的非空参数默认值和替换规则，字段值为 `null`；更新时请省略要保留的规则，`[]` 表示清空。
+- 每次调用写入审计，随请求历史保留期一起清理。参数摘要会遮蔽密钥类字段、隐私白名单、自定义检测规则、改写请求头的值、参数默认值与替换规则。读取旧审计时也会脱敏，但不会重写历史数据。
 - 通过 MCP 创建的服务商不含上游密钥，需在控制台补录密钥后才能推理；统一多渠道地址的编辑仍留在控制台。
-- `set_settings` 可修改重试与超时、正文记录与保留期、在线监测、AI 服务池与代理池总开关、工作区名称和网关地址。MCP 服务器总开关、密钥复制动态验证要求、隧道内核路径和模型名归一化规则不能通过 MCP 修改：前者留在「设置 → 安全」，归一化规则请用 `set_normalize_rules`。
+- MCP 写授权允许通过 `set_settings` 修改全网关的隐私保护、密钥登录失败次数限制、重试与超时、正文记录与保留期、在线监测、AI 服务池与代理池总开关、工作区名称和网关地址。MCP 服务器总开关、密钥复制动态验证要求、隧道内核路径仅可在控制台修改；归一化规则请用 `set_normalize_rules`。
 - 写入工具若报告“配置已保存，但运行时快照刷新失败”，数据库修改已生效但推理可能仍用旧配置；不要直接重试创建操作，以免重复创建。先排查数据库读取错误，再刷新运行时配置或重启网关。
 
 #### 用 MCP 排查渠道报错
@@ -1039,9 +1041,11 @@ The gateway embeds an MCP (Model Context Protocol) server at `{gateway origin}/m
 - The 10 write tools are `create_provider`, `update_provider`, `create_route`, `update_route`, `delete_route`, `set_provider_enabled`, `set_route_enabled`, `set_model_price`, `set_normalize_rules` and `test_route`. `set_normalize_rules` replaces the model-name normalization rules (router prefixes, functional suffixes and explicit mappings) and validates the whole set against the console's contract before any write. It rejects protected tokens, context sizes, invalid regex, unstable mappings and conflicts. Rust regexes exclude lookaround and backreferences. Read-only keys never see write tools in `tools/list`. Unauthorized calls return tool-level errors without ending the session. Tools do not provide upstream keys, client-key plaintexts, plugin secrets or full subscription URLs.
 - Every HTTP request re-authenticates: disabling the key, revoking its MCP grant, or flipping the master switch takes effect immediately — existing sessions never extend authorization.
 - Read access covers the entire gateway, including other keys' names, IPs, audit summaries and saved conversations. Grant access only to trusted keys.
-- Every call is audited with a masked argument summary (secret-like fields redacted) and pruned together with request-history retention.
+- `list_client_keys` shows full policy only for the calling key. Other keys expose only ID, name and enabled state. `list_proxy_pools` returns pool metadata and aggregate tunnel status. In `list_plugins`, `config` is always `{}` (`config_redacted: true`); use `config_present` to check for a non-empty stored configuration.
+- `get_settings` omits console-only settings, the privacy allowlist and custom detection rules. Provider and route lists name hidden non-empty defaults and replacement lists in `rewrite_redacted` and return `null` for those fields. Omit lists you wish to keep when updating; `[]` clears them.
+- Every call is audited and pruned with request history. Summaries mask secret-like fields, the privacy allowlist, custom detection rules, rewrite header values, parameter defaults and replacement rules. Older audit rows are masked on read, not rewritten in storage.
 - Providers created over MCP carry no upstream keys — add keys in the console before inference; unified multi-address editing stays console-only.
-- `set_settings` changes retry and timeout budgets, body logging and retention, provider monitor defaults, the AI pool and proxy pool master switches, the workspace name and the gateway address. The MCP server switch, the key-copy TOTP requirement, the sidecar executable path and model-name normalization rules stay out of reach: the first two live in Settings → Security, the rules in `set_normalize_rules`.
+- The MCP write grant allows `set_settings` to change gateway-wide privacy protection, the key sign-in failure limit, retry and timeout budgets, body logging and retention, provider monitor defaults, the AI pool and proxy pool master switches, the workspace name and the gateway address. The MCP server switch, key-copy TOTP requirement and sidecar executable path are console-only. Use `set_normalize_rules` for model-name normalization rules.
 - If a write tool reports that configuration was saved but runtime snapshot refresh failed, the database change is committed while inference may still use the old configuration. Do not blindly retry creates; resolve the database read failure, then refresh the runtime configuration or restart the gateway.
 
 #### Troubleshoot channel errors with MCP

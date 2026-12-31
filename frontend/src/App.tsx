@@ -102,6 +102,7 @@ function App() {
           onOpenMobile={() => setMobileNav(true)}
           onOpenSearch={() => setSearchOpen(true)}
           onOpenWorkspace={() => setWorkspaceOpen(true)}
+          onOpenSystem={() => navigate('System')}
         />
 
         <div className="page-content">

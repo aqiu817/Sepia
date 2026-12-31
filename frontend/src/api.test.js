@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { ApiError, apiClient, keyCreateInput, keyInput, policyInput, mapProvider, mapModelSyncJob, mapMetadataSyncAnswer, mapRequest, mapRoute, modelSyncStatusOf, providerInput, routeInput, keyScopeChanges } from './api.ts'
+import { ApiError, apiClient, keyCreateInput, keyInput, policyInput, mapAttempt, mapProvider, mapModelSyncJob, mapMetadataSyncAnswer, mapRequest, mapRoute, modelSyncStatusOf, providerInput, routeInput, keyScopeChanges } from './api.ts'
 import { scopedModels } from './key-models.ts'
 
 const remoteProvider = { id: 7, name: 'Local OpenAI', protocol: 'openai', endpoint: 'http://127.0.0.1:9000/v1', models: ['local-model'], key_count: 2, enabled: true, group_id: 'official' }
@@ -40,6 +40,18 @@ test('maps real backend records to existing UI shapes', () => {
   // A request a replica uploaded carries the pairing name it came from.
   assert.equal(mapRequest(remoteRequest).originSite, '')
   assert.equal(mapRequest({ ...remoteRequest, origin_site: 'office' }).originSite, 'office')
+})
+test('maps the upstream protocol that served a request and each attempt', () => {
+  // Rows recorded before the gateway stored the serving leg carry none.
+  assert.equal(mapRequest(remoteRequest).servedProtocol, null)
+  assert.equal(mapRequest({ ...remoteRequest, served_protocol: null }).servedProtocol, null)
+  assert.equal(mapRequest({ ...remoteRequest, served_protocol: 'openai-responses' }).servedProtocol, 'openai-responses')
+  const attempt = { id: 3, request_id: 'req-real', provider_id: 7, provider_key_id: 2, model: 'local-model', protocol: 'openai-responses', status: 'success', error: null, input_tokens: 10, output_tokens: 5, latency_ms: 25, created_at: '2026-11-11T10:00:00Z' }
+  assert.equal(mapAttempt(attempt).protocol, 'openai-responses')
+  assert.equal(mapAttempt({ ...attempt, protocol: null }).protocol, null)
+  const legacy = { ...attempt }
+  delete legacy.protocol
+  assert.equal(mapAttempt(legacy).protocol, null)
 })
 
 test('maps the model sync status the console translates', () => {

@@ -1228,6 +1228,49 @@ async fn unlimited_mode_retries_a_529_overload_round() {
 }
 
 #[tokio::test]
+async fn unlimited_mode_returns_quota_denial_before_retrying_another_candidate() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let failed = counted_upstream(503, hits.clone()).await;
+    let healthy = counted_upstream(200, Arc::new(AtomicUsize::new(0))).await;
+    let (store, key, directory, _) = store_with_http_candidates(
+        "quota-before-retry.db",
+        &[("failed", failed), ("unpriced", healthy)],
+    )
+    .await;
+    let pool = sqlx::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        directory.path().join("quota-before-retry.db").display()
+    ))
+    .await
+    .unwrap();
+    let key_id = store.client_keys().await.unwrap()[0].id;
+    sqlx::query("UPDATE client_keys SET max_amount_micros = 100 WHERE id = ?")
+        .bind(key_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let providers = store.providers().await.unwrap();
+    store
+        .set_model_price(providers[0].id, "upstream-model", 1, 1, 0, 0)
+        .await
+        .unwrap();
+    store.set_setting("max_attempts", &json!(0)).await.unwrap();
+    let address = serve(app(AppState::for_testing(store.clone()).await)).await;
+    let started = std::time::Instant::now();
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/chat/completions"))
+        .bearer_auth(&key)
+        .timeout(std::time::Duration::from_secs(3))
+        .json(&json!({"model":"chat","messages":[{"role":"user","content":"Hello"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 429);
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn inference_json_accepts_more_than_the_extractor_default_but_enforces_the_outer_cap() {
     use axum::{body::Body, http::Request};
     use tower::ServiceExt;

@@ -108,6 +108,7 @@ test('server settings merge over browser preferences without replacing local cho
     max_attempts: 6,
     log_bodies: true,
     body_retention_days: 14,
+    stats_retention_days: 90,
   })
   assert.equal(merged.workspace, 'Gateway')
   assert.equal(merged.host, 'gateway.example')
@@ -115,6 +116,7 @@ test('server settings merge over browser preferences without replacing local cho
   assert.equal(merged.retries, '6')
   assert.equal(merged.logBodies, true)
   assert.equal(merged.bodyRetentionDays, '14')
+  assert.equal(merged.statsRetentionDays, '90')
   assert.equal(merged.language, '简体中文')
   assert.equal(merged.theme, 'Light')
 })
@@ -209,6 +211,7 @@ test('absent server settings fall back to gateway defaults instead of stale brow
     retryAfterCap: '30',
     logBodies: true,
     bodyRetentionDays: '30',
+    statsRetentionDays: '60',
     normalizePrefixes: ['legacy-'],
     normalizeSuffixes: ['-legacy'],
     normalizeMappings: [{ variant: 'old', canonical: 'new' }],
@@ -234,6 +237,7 @@ test('absent server settings fall back to gateway defaults instead of stale brow
     'retryAfterCap',
     'logBodies',
     'bodyRetentionDays',
+    'statsRetentionDays',
     'normalizePrefixes',
     'normalizeSuffixes',
     'normalizeMappings',
@@ -254,6 +258,7 @@ test('switching to an empty database library never migrates the previous server 
     workspace_name: 'Old workspace',
     log_bodies: true,
     body_retention_days: 30,
+    stats_retention_days: 90,
     proxy_pool_enabled: true,
     require_totp_for_key_copy: false,
     model_normalize_router_prefixes: ['legacy-'],
@@ -266,6 +271,7 @@ test('switching to an empty database library never migrates the previous server 
   const newDisplayed = mergeServerSettings(oldDisplayed, {})
   assert.equal(newDisplayed.logBodies, false)
   assert.equal(newDisplayed.bodyRetentionDays, '0')
+  assert.equal(newDisplayed.statsRetentionDays, '0')
   assert.equal(newDisplayed.proxyPoolEnabled, false)
   assert.deepEqual(newDisplayed.normalizePrefixes, [])
   assert.deepEqual(newDisplayed.normalizeMappings, [])
@@ -278,6 +284,7 @@ test('switching to an empty database library never migrates the previous server 
   const afterSave = mergeServerSettings(newDisplayed, newServer)
   assert.equal(afterSave.logBodies, false)
   assert.equal(afterSave.bodyRetentionDays, '0')
+  assert.equal(afterSave.statsRetentionDays, '0')
   assert.equal(afterSave.proxyPoolEnabled, false)
   assert.deepEqual(afterSave.normalizePrefixes, [])
 })

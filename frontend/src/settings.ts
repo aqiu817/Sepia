@@ -4,9 +4,18 @@ import { legacyThemePreference, type ThemeModeChoice, type ThemeSkin } from './t
 import type { NavLayout } from './nav.ts'
 import { isSiteLocalSetting } from './site.ts'
 
+/** Accelerator prefixes the gateway uses ahead of the official download when no `update_mirrors` setting is stored. */
+export const BUILTIN_UPDATE_MIRRORS = ['https://ghproxy.net/', 'https://gh-proxy.com/']
+
+/** Lines of the mirrors textarea that carry a prefix, trimmed and without duplicates. */
+export function parseUpdateMirrors(value: string): string[] {
+  const lines = value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
+  return [...new Set(lines)]
+}
+
 export const defaultSettings: Settings = {
   workspace: 'Personal workspace', language: 'English', telemetry: false, updates: true,
-  deployment: 'local', protocol: 'http', host: '127.0.0.1', port: '5000', allowLan: false, requestLogging: true, logBodies: false, bodyRetentionDays: '0',
+  deployment: 'local', protocol: 'http', host: '127.0.0.1', port: '5000', allowLan: false, requestLogging: true, logBodies: false, bodyRetentionDays: '0', statsRetentionDays: '0',
   retries: '3', connectTimeout: '10', firstByteTimeout: '60', streamIdleTimeout: '60', retryAfterCap: '5',
   providerMonitorInterval: '60', providerMonitorTimeout: '10', providerMonitorFailureThreshold: '1', providerMonitorRecoveryThreshold: '1', providerMonitorExemptStatusCodes: '',
   strategy: 'Failover', affinity: false, affinityTtl: '30', circuitBreaker: false,
@@ -20,6 +29,8 @@ export const defaultSettings: Settings = {
   requireTotpForKeyCopy: true,
   keyLoginMaxFailed: '5',
   singBoxPath: '',
+  // One GitHub accelerator prefix per line; the server's `update_mirrors`.
+  updateMirrors: BUILTIN_UPDATE_MIRRORS.join('\n'),
   sharedThemeEnabled: false,
   navLayout: 'sepia',
   sidebarWidth: 216,
@@ -85,6 +96,7 @@ export const serverSettingKeys = [
   'providerMonitorExemptStatusCodes',
   'logBodies',
   'bodyRetentionDays',
+  'statsRetentionDays',
   'normalizePrefixes',
   'normalizeSuffixes',
   'normalizeMappings',
@@ -94,6 +106,7 @@ export const serverSettingKeys = [
   'requireTotpForKeyCopy',
   'keyLoginMaxFailed',
   'singBoxPath',
+  'updateMirrors',
   'sharedThemeEnabled',
   'themeSkin',
   'themeMode',
@@ -123,6 +136,7 @@ const serverSettingWireKeys: Record<ServerSettingKey, string> = {
   providerMonitorExemptStatusCodes: 'provider_monitor_exempt_status_codes',
   logBodies: 'log_bodies',
   bodyRetentionDays: 'body_retention_days',
+  statsRetentionDays: 'stats_retention_days',
   normalizePrefixes: 'model_normalize_router_prefixes',
   normalizeSuffixes: 'model_normalize_functional_suffixes',
   normalizeMappings: 'model_normalize_explicit_mappings',
@@ -132,6 +146,7 @@ const serverSettingWireKeys: Record<ServerSettingKey, string> = {
   requireTotpForKeyCopy: 'require_totp_for_key_copy',
   keyLoginMaxFailed: 'key_login_max_failed',
   singBoxPath: 'sing_box_path',
+  updateMirrors: 'update_mirrors',
   sharedThemeEnabled: 'shared_theme_enabled',
   themeSkin: 'shared_theme_skin',
   themeMode: 'shared_theme_mode',
@@ -230,8 +245,12 @@ function serverSettingWireValue(key: ServerSettingKey, settings: Settings): unkn
       return parseProviderMonitorStatusCodes(settings.providerMonitorExemptStatusCodes)
     case 'bodyRetentionDays':
       return Number(settings.bodyRetentionDays)
+    case 'statsRetentionDays':
+      return Number(settings.statsRetentionDays)
     case 'keyLoginMaxFailed':
       return parseKeyLoginMaxFailed(settings.keyLoginMaxFailed)
+    case 'updateMirrors':
+      return parseUpdateMirrors(settings.updateMirrors)
     default:
       return settings[key]
   }

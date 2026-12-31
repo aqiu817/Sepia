@@ -7,6 +7,7 @@ pub mod backup;
 pub mod backup_import;
 pub mod bootstrap;
 pub(crate) mod client_ip;
+pub mod context_probe;
 pub mod controls;
 pub mod crypto;
 pub mod database;

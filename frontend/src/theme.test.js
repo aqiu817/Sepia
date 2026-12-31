@@ -10,15 +10,15 @@ import {
 } from './theme.ts'
 
 test('uses the existing accent colors in dark mode', () => {
-  assert.deepEqual(themeTokens('dark', 'Sage'), { accent: '#c4eaaa', accentText: '#1a2a1a', connection: '#c4eaaa', focus: '#c4eaaa' })
-  assert.deepEqual(themeTokens('dark', 'Sky'), { accent: '#a5cfe5', accentText: '#152a34', connection: '#a5cfe5', focus: '#a5cfe5' })
+  assert.deepEqual(themeTokens('dark', 'Sage'), { accent: '#c4eaaa', accentText: '#1a2a1a', connection: '#c4eaaa', focus: '#c4eaaa', select: '#c4eaaa' })
+  assert.deepEqual(themeTokens('dark', 'Sky'), { accent: '#a5cfe5', accentText: '#152a34', connection: '#a5cfe5', focus: '#a5cfe5', select: '#a5cfe5' })
 })
 
 test('uses readable accent variants for every light theme preference', () => {
-  assert.deepEqual(themeTokens('light', 'Sage'), { accent: '#426b31', accentText: '#ffffff', connection: '#426b31', focus: '#426b31' })
-  assert.deepEqual(themeTokens('light', 'Sky'), { accent: '#2d6078', accentText: '#ffffff', connection: '#2d6078', focus: '#2d6078' })
-  assert.deepEqual(themeTokens('light', 'Lavender'), { accent: '#65548e', accentText: '#ffffff', connection: '#65548e', focus: '#65548e' })
-  assert.deepEqual(themeTokens('light', 'Sand'), { accent: '#78552b', accentText: '#ffffff', connection: '#78552b', focus: '#78552b' })
+  assert.deepEqual(themeTokens('light', 'Sage'), { accent: '#426b31', accentText: '#ffffff', connection: '#426b31', focus: '#426b31', select: '#426b31' })
+  assert.deepEqual(themeTokens('light', 'Sky'), { accent: '#2d6078', accentText: '#ffffff', connection: '#2d6078', focus: '#2d6078', select: '#2d6078' })
+  assert.deepEqual(themeTokens('light', 'Lavender'), { accent: '#65548e', accentText: '#ffffff', connection: '#65548e', focus: '#65548e', select: '#65548e' })
+  assert.deepEqual(themeTokens('light', 'Sand'), { accent: '#78552b', accentText: '#ffffff', connection: '#78552b', focus: '#78552b', select: '#78552b' })
 })
 
 test('falls back to Sage for an unknown accent preference', () => {
@@ -26,8 +26,20 @@ test('falls back to Sage for an unknown accent preference', () => {
 })
 
 test('the Octopus skin pins its Scandi mint palette regardless of accent', () => {
-  assert.deepEqual(themeTokens('dark', 'Sky', 'octopus'), { accent: '#6ba887', accentText: '#151107', connection: '#6ba887', focus: '#6ba887' })
-  assert.deepEqual(themeTokens('light', 'Sand', 'octopus'), { accent: '#599576', accentText: '#f9f8f5', connection: '#599576', focus: '#599576' })
+  assert.deepEqual(themeTokens('dark', 'Sky', 'octopus'), { accent: '#6ba887', accentText: '#151107', connection: '#6ba887', focus: '#6ba887', select: '#608da4' })
+  assert.deepEqual(themeTokens('light', 'Sand', 'octopus'), { accent: '#599576', accentText: '#f9f8f5', connection: '#599576', focus: '#599576', select: '#6996ad' })
+})
+
+test('the Octopus skin keeps the original blue selection accent apart from the mint primary', () => {
+  // Octopus globals.css: --accent oklch(0.62 0.06 230) dark / oklch(0.65 0.06 230) light.
+  for (const mode of ['dark', 'light']) {
+    const tokens = themeTokens(mode, 'Sage', 'octopus')
+    assert.notEqual(tokens.select, tokens.accent)
+    assert.equal(tokens.select, mode === 'dark' ? '#608da4' : '#6996ad')
+    assert.equal(tokens.accent, mode === 'dark' ? '#6ba887' : '#599576')
+  }
+  // Under the Sepia skin the selection role stays on the picked accent.
+  assert.equal(themeTokens('dark', 'Sky').select, themeTokens('dark', 'Sky').accent)
 })
 
 test('the colour mode resolves on its own for either theme', () => {

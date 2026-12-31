@@ -168,6 +168,7 @@ type RequestClearJob = {
   phase?: 'deleting' | 'done' | 'failed'
   deleted_rows: number
   error: string | null
+  keep_stats?: boolean
 }
 
 type Patch = Partial<Settings>
@@ -347,6 +348,7 @@ export default function SettingsView({ themeSwitch, setThemeSwitch }: {
   const [proxyBusy, setProxyBusy] = useState(false)
   const [deleteAllRoutesOpen, setDeleteAllRoutesOpen] = useState(false)
   const [clearHistoryOpen, setClearHistoryOpen] = useState(false)
+  const [clearDetailsOpen, setClearDetailsOpen] = useState(false)
   // Rows the running clear job has deleted so far; null when no clear runs.
   const [clearHistoryProgress, setClearHistoryProgress] = useState<number | null>(null)
   const clearHistoryMounted = useRef(true)
@@ -356,13 +358,17 @@ export default function SettingsView({ themeSwitch, setThemeSwitch }: {
       clearHistoryMounted.current = false
     }
   }, [])
-  const clearHistory = async () => {
+  const clearHistory = async (keepStats: boolean) => {
     // The clear runs as a job: the DELETE starts it, the dialog follows the
     // deleted row count until the job ended, then the emptied log is re-read.
-    // (An older gateway answers the finished clear with no job.)
+    // (An older gateway answers the finished clear with no job.) `keep_stats`
+    // clears the details only and keeps the hourly usage statistics.
     setClearHistoryProgress(0)
     try {
-      let job = await api<RequestClearJob>('/api/v1/requests', { method: 'DELETE' })
+      let job = await api<RequestClearJob>(
+        `/api/v1/requests${keepStats ? '?keep_stats=1' : ''}`,
+        { method: 'DELETE' },
+      )
       while (job.phase === 'deleting') {
         await new Promise<void>((resume) => setTimeout(resume, 1000))
         if (!clearHistoryMounted.current) return
@@ -375,9 +381,12 @@ export default function SettingsView({ themeSwitch, setThemeSwitch }: {
         return
       }
       setClearHistoryOpen(false)
+      setClearDetailsOpen(false)
       setClearHistoryProgress(null)
       await refresh(undefined, ['requests', 'analytics'])
-      notify(t('historyCleared'))
+      // A second DELETE joins a running job, so the job's own mode decides
+      // the notice, not the button that started this call.
+      notify(t(job.keep_stats ? 'detailsCleared' : 'historyCleared'))
     } catch (cause) {
       setClearHistoryProgress(null)
       notify(cause instanceof Error ? cause.message : String(cause))
@@ -534,6 +543,11 @@ export default function SettingsView({ themeSwitch, setThemeSwitch }: {
     const retentionDays = Number(nextSettings.bodyRetentionDays)
     if (!Number.isInteger(retentionDays) || retentionDays < 0 || retentionDays > 3650) {
       notify(t('bodyRetentionValidation'))
+      return
+    }
+    const statsRetentionDays = Number(nextSettings.statsRetentionDays)
+    if (!Number.isInteger(statsRetentionDays) || statsRetentionDays < 0 || statsRetentionDays > 3650) {
+      notify(t('statsRetentionValidation'))
       return
     }
     if (parseKeyLoginMaxFailed(nextSettings.keyLoginMaxFailed) === null) {
@@ -879,6 +893,20 @@ export default function SettingsView({ themeSwitch, setThemeSwitch }: {
                       aria-label={t('bodyRetentionDays')}
                     />
                   </SettingRow>
+                  <SettingRow
+                    title={t('statsRetentionDays')}
+                    description={t('statsRetentionDaysDescription')}
+                  >
+                    <input
+                      className="field"
+                      type="number"
+                      min={0}
+                      max={3650}
+                      value={draft.statsRetentionDays}
+                      onChange={(e) => update('statsRetentionDays', e.target.value)}
+                      aria-label={t('statsRetentionDays')}
+                    />
+                  </SettingRow>
                 </fieldset>
                 {!isAdmin && <p className="setting-note">{t('settingsAdminOnly')}</p>}
                 {isAdmin && isReplica && <p className="setting-note">{t('settingsReplicaOnly')}</p>}
@@ -931,18 +959,29 @@ export default function SettingsView({ themeSwitch, setThemeSwitch }: {
                 <section className="settings-card glass-panel">
                   <div className="settings-card-title">
                     <div>
-                      <h3>{t('clearHistory')}</h3>
+                      <h3>{t('requests')}</h3>
                       <p>{t('clearHistoryCardDescription')}</p>
                     </div>
-                    <button
-                      type="button"
-                      className="button danger-solid"
-                      disabled={requests.length === 0}
-                      onClick={() => setClearHistoryOpen(true)}
-                    >
-                      <Trash2 size={14} />
-                      {t('clearHistory')}
-                    </button>
+                    <div className="settings-export-buttons">
+                      <button
+                        type="button"
+                        className="button secondary"
+                        disabled={requests.length === 0}
+                        onClick={() => setClearDetailsOpen(true)}
+                      >
+                        <Trash2 size={14} />
+                        {t('clearDetails')}
+                      </button>
+                      <button
+                        type="button"
+                        className="button danger-solid"
+                        disabled={requests.length === 0}
+                        onClick={() => setClearHistoryOpen(true)}
+                      >
+                        <Trash2 size={14} />
+                        {t('clearHistory')}
+                      </button>
+                    </div>
                   </div>
                   {requests.length === 0 && (
                     <div className="empty-state">{t('noRequestsToClear')}</div>
@@ -1683,7 +1722,7 @@ export default function SettingsView({ themeSwitch, setThemeSwitch }: {
         <form
           onSubmit={(event) => {
             event.preventDefault()
-            void clearHistory()
+            void clearHistory(false)
           }}
         >
           {clearHistoryProgress !== null && (
@@ -1694,6 +1733,32 @@ export default function SettingsView({ themeSwitch, setThemeSwitch }: {
           <DialogActions
             onClose={() => setClearHistoryOpen(false)}
             label={t('clearHistoryConfirmAction')}
+            disabled={clearHistoryProgress !== null}
+            danger
+          />
+        </form>
+      </Modal>
+
+      <Modal
+        open={clearDetailsOpen}
+        onClose={() => setClearDetailsOpen(false)}
+        title={t('clearDetailsTitle')}
+        description={t('clearDetailsDescription')}
+      >
+        <form
+          onSubmit={(event) => {
+            event.preventDefault()
+            void clearHistory(true)
+          }}
+        >
+          {clearHistoryProgress !== null && (
+            <p className="setting-note" role="status">
+              {t('clearHistoryProgress', { count: clearHistoryProgress })}
+            </p>
+          )}
+          <DialogActions
+            onClose={() => setClearDetailsOpen(false)}
+            label={t('clearDetailsConfirmAction')}
             disabled={clearHistoryProgress !== null}
             danger
           />

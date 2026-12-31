@@ -20,11 +20,11 @@ export type ApiProviderMonitorCheck = { provider_id: number; checked_at: string;
 export type ApiProviderMonitorHistory = { checks: ApiProviderMonitorCheck[] }
 export type ApiProvider = { id: number; name: string; protocol: ProviderProtocol; endpoint: string; endpoint_requires_edit?: boolean; models: string[]; key_count: number; enabled: boolean; group_id: string; auto_sync_models?: boolean; model_sync_last_attempt_at?: string | null; model_sync_last_error?: string; model_sync_status?: ProviderModelSyncStatus | null; plugin_id?: string | null; proxy_pool_id?: number | null; mode?: 'single' | 'unified'; monitor?: ApiProviderMonitor; keys?: { id: number; models: string[] | null; endpoint_id?: number | null }[]; endpoints?: { id: number; endpoint: string; endpoint_requires_edit?: boolean; keys?: { id: number; models: string[] | null }[] }[] } & WireRewrite
 export type ApiRoute = { id: number; slug: string; name: string; description: string; patterns: string[]; is_default: boolean; list_members: boolean; enabled: boolean; candidates: [number, string][]; strategy?: string; weights?: number[]; max_attempts?: number | null } & WireRewrite
-export type ApiRequest = { id: string; protocol: string; model: string; requested_model?: string; route?: string; status: string; input_tokens: number; output_tokens: number; cost_micros: number; latency_ms: number; created_at: string; provider?: string; key?: string; client_ip?: string | null; user_agent?: string | null; reasoning_effort?: string | null; origin_site?: string; first_byte_ms?: number | null; cached_tokens?: number; cache_write_tokens?: number; reasoning_tokens?: number; has_body?: boolean; errors?: string[]; privacy?: unknown }
+export type ApiRequest = { id: string; protocol: string; served_protocol?: string | null; model: string; requested_model?: string; route?: string; status: string; input_tokens: number; output_tokens: number; cost_micros: number; latency_ms: number; created_at: string; provider?: string; key?: string; client_ip?: string | null; user_agent?: string | null; reasoning_effort?: string | null; origin_site?: string; first_byte_ms?: number | null; cached_tokens?: number; cache_write_tokens?: number; reasoning_tokens?: number; has_body?: boolean; errors?: string[]; privacy?: unknown }
 export type ApiRequestPage = { items: ApiRequest[]; total: null; has_more: boolean; page: number; page_size: number }
 export type ApiLiveRequest = { request_id: string; input_tokens?: number; output_tokens?: number; cached_tokens?: number; cache_write_tokens?: number; reasoning_tokens?: number; output_chars?: number }
 export type ApiLiveRequests = { requests: ApiLiveRequest[] }
-export type ApiAttempt = { id: number; request_id: string; provider_id: number | null; provider_key_id: number | null; model: string; status: string; error: string | null; input_tokens: number; output_tokens: number; latency_ms: number; created_at: string }
+export type ApiAttempt = { id: number; request_id: string; provider_id: number | null; provider_key_id: number | null; model: string; protocol?: string | null; status: string; error: string | null; input_tokens: number; output_tokens: number; latency_ms: number; created_at: string }
 export type ApiClientKey = { id: number; name: string; token_hint?: string | null; copyable?: boolean; models: string[]; token_limit: number; max_amount_micros: number; rpm: number; tpm: number; expires_at: string | null; enabled: boolean; mcp_enabled?: boolean; mcp_write?: boolean; model_groups?: number[]; ip_whitelist?: string[]; model_quotas?: Record<string, { rpm: number; tpm: number }>; allowed_groups?: string[]; excluded_providers?: number[] }
 export type ApiGroup = { id: string; name: string; description: string }
 export type ApiModelGroup = { id: number; name: string; description: string; members: string[]; created_at: string; updated_at: string }
@@ -38,13 +38,13 @@ export type ApiSharedTheme = {
   nav_layout: NavLayout
   sidebar_width: number
 }
-export type ApiSettings = Partial<{ shared_theme_enabled?: boolean; shared_theme_skin?: ThemeSkin; shared_theme_mode?: ThemeModeChoice; shared_theme_accent?: string; shared_theme_log_style?: 'sepia' | 'octopus'; shared_theme_nav_layout?: NavLayout; shared_theme_sidebar_width?: number; connect_timeout_seconds: number; first_byte_timeout_seconds: number; stream_idle_timeout_seconds: number; max_attempts: number; retry_after_cap_seconds: number; key_login_max_failed: number; provider_monitor_interval_seconds: number; provider_monitor_timeout_seconds: number; provider_monitor_failure_threshold: number; provider_monitor_recovery_threshold: number; provider_monitor_exempt_status_codes: number[]; log_bodies: boolean; body_retention_days: number; model_normalize_router_prefixes: string[]; model_normalize_functional_suffixes: string[]; model_normalize_explicit_mappings: { variant: string; canonical: string }[]; ai_pool_enabled: boolean; mcp_server_enabled: boolean; proxy_pool_enabled: boolean; require_totp_for_key_copy: boolean; sing_box_path: string; workspace_name: string; gateway_deployment: 'local' | 'cloud'; gateway_protocol: 'http' | 'https'; gateway_host: string; gateway_port: string }>
+export type ApiSettings = Partial<{ shared_theme_enabled?: boolean; shared_theme_skin?: ThemeSkin; shared_theme_mode?: ThemeModeChoice; shared_theme_accent?: string; shared_theme_log_style?: 'sepia' | 'octopus'; shared_theme_nav_layout?: NavLayout; shared_theme_sidebar_width?: number; connect_timeout_seconds: number; first_byte_timeout_seconds: number; stream_idle_timeout_seconds: number; max_attempts: number; retry_after_cap_seconds: number; key_login_max_failed: number; provider_monitor_interval_seconds: number; provider_monitor_timeout_seconds: number; provider_monitor_failure_threshold: number; provider_monitor_recovery_threshold: number; provider_monitor_exempt_status_codes: number[]; log_bodies: boolean; body_retention_days: number; stats_retention_days: number; model_normalize_router_prefixes: string[]; model_normalize_functional_suffixes: string[]; model_normalize_explicit_mappings: { variant: string; canonical: string }[]; ai_pool_enabled: boolean; mcp_server_enabled: boolean; proxy_pool_enabled: boolean; require_totp_for_key_copy: boolean; sing_box_path: string; update_mirrors: string[]; workspace_name: string; gateway_deployment: 'local' | 'cloud'; gateway_protocol: 'http' | 'https'; gateway_host: string; gateway_port: string }>
 export type ApiAnalyticsTotals = { requests: number; successful: number; failed?: number; cancelled?: number; in_flight?: number; input_tokens: number; output_tokens: number; cost_micros: number; latency_ms?: number; successful_latency_ms?: number; priced_requests?: number; unpriced_requests?: number }
 // `by_provider` splits upstream attempts from distinct client requests;
 // `by_provider_series` shares the `series` bucket keys and omits empty buckets.
 export type ApiProviderAggregate = { provider_id: number | null; attempts: number; requests: number; successful_requests: number; successful_attempts: number; latency_ms: number }
 export type ApiProviderSeriesPoint = { time: string; provider_id: number | null; attempts: number; successful_attempts?: number }
-export type ApiAnalytics = ApiAnalyticsTotals & { previous_totals?: ApiAnalyticsTotals | null; window?: { from: string | null; to: string | null; bucket_seconds: number }; coverage?: { has_usage: boolean; first_request_at: string | null; latest_request_at: string | null }; series?: { time: string; requests: number; successful: number; cost_micros: number; tokens: number; latency_ms: number }[]; by_model?: { model: string; requests: number }[]; by_provider?: ApiProviderAggregate[]; by_provider_series?: ApiProviderSeriesPoint[]; by_route?: { route: string; requests: number; successful: number; tokens: number; latency_ms: number }[] }
+export type ApiAnalytics = ApiAnalyticsTotals & { previous_totals?: ApiAnalyticsTotals | null; window?: { from: string | null; to: string | null; bucket_seconds: number }; coverage?: { has_usage: boolean; first_request_at: string | null; latest_request_at: string | null; details_pruned_through?: string | null }; series?: { time: string; requests: number; successful: number; cost_micros: number; tokens: number; latency_ms: number }[]; by_model?: { model: string; requests: number }[]; by_provider?: ApiProviderAggregate[]; by_provider_series?: ApiProviderSeriesPoint[]; by_route?: { route: string; requests: number; successful: number; tokens: number; latency_ms: number }[] }
 /** The Overview's window read: `/analytics?fields=…` returns only the sections the board uses. */
 export type ApiOverviewAnalytics = Omit<ApiAnalytics, 'by_model' | 'by_route'>
 /** `GET /api/v1/analytics/activity` — daily buckets over the 53 Monday-first weeks the activity grid shows. */
@@ -287,12 +287,13 @@ export function mapRequest(request: ApiRequest): RequestRecord {
     cacheWriteTokens: request.cache_write_tokens ?? 0,
     reasoningTokens: request.reasoning_tokens ?? 0,
     protocol: request.protocol,
+    servedProtocol: request.served_protocol ?? null,
     hasBody: request.has_body === true,
     errors: request.errors ?? [],
   }
 }
 export function mapAttempt(attempt: ApiAttempt): AttemptRecord {
-  return { id: attempt.id, requestId: attempt.request_id, providerId: attempt.provider_id, providerKeyId: attempt.provider_key_id, model: attempt.model, status: attempt.status, error: attempt.error, inputTokens: attempt.input_tokens, outputTokens: attempt.output_tokens, latencyMs: attempt.latency_ms, createdAt: attempt.created_at }
+  return { id: attempt.id, requestId: attempt.request_id, providerId: attempt.provider_id, providerKeyId: attempt.provider_key_id, model: attempt.model, protocol: attempt.protocol ?? null, status: attempt.status, error: attempt.error, inputTokens: attempt.input_tokens, outputTokens: attempt.output_tokens, latencyMs: attempt.latency_ms, createdAt: attempt.created_at }
 }
 export type ApiPluginPreview = Pick<ApiPlugin, 'id' | 'name' | 'version' | 'sha256' | 'permissions' | 'http_origins' | 'http_origins_invalid'>
 
@@ -490,6 +491,54 @@ export function mapMetadataSyncJob(raw: ApiMetadataSyncJob): MetadataSyncJob {
 export function mapMetadataSyncAnswer(raw: ApiMetadataSyncJob | ApiMetadataSyncResult): MetadataSyncJob {
   if ('phase' in raw) return mapMetadataSyncJob(raw)
   return { startedAt: '', phase: 'done', sources: [], warnings: raw.warnings ?? [], result: raw, error: '' }
+}
+/** One filler probe in a context-probe job, as the gateway reports it. */
+export type ApiContextProbeStep = { tokens: number; outcome: 'accepted' | 'rejected_overflow' | 'error'; latency_ms: number; error: string | null }
+/** The measured window of a finished context probe. */
+export type ApiContextProbeResult = { fits_advertised: boolean; lower_bound: number; upper_bound: number | null }
+/** A context probe job (`/api/v1/providers/{id}/context-probe`): the probe ladder so far and, once the job ends, the measured window or why nothing was measured. One job runs gateway-wide; the snapshot names its provider and model. */
+export type ApiContextProbeJob = { started_at: string; provider_id: number; model: string; phase: 'probing' | 'done' | 'failed' | 'cancelled'; advertised_tokens: number; probes: ApiContextProbeStep[]; result: ApiContextProbeResult | null; error: string | null }
+export type ContextProbeStep = { tokens: number; outcome: ApiContextProbeStep['outcome']; latencyMs: number; error: string }
+export type ContextProbeResult = { fitsAdvertised: boolean; lowerBound: number; upperBound: number | null }
+export type ContextProbeJob = { startedAt: string; providerId: number; model: string; phase: ApiContextProbeJob['phase']; advertisedTokens: number; probes: ContextProbeStep[]; result: ContextProbeResult | null; error: string }
+export function mapContextProbeJob(raw: ApiContextProbeJob): ContextProbeJob {
+  return {
+    startedAt: raw.started_at,
+    providerId: raw.provider_id,
+    model: raw.model,
+    phase: raw.phase,
+    advertisedTokens: raw.advertised_tokens,
+    probes: (raw.probes ?? []).map((step) => ({ tokens: step.tokens, outcome: step.outcome, latencyMs: step.latency_ms, error: step.error ?? '' })),
+    result: raw.result
+      ? { fitsAdvertised: raw.result.fits_advertised, lowerBound: raw.result.lower_bound, upperBound: raw.result.upper_bound }
+      : null,
+    error: raw.error ?? '',
+  }
+}
+export type ContextProbeTone = 'positive' | 'warning' | 'danger' | 'neutral'
+/** Visible label and tone of one probe-ladder row. */
+export function contextProbeOutcomeInfo(outcome: ApiContextProbeStep['outcome']): { key: TranslationKey; tone: ContextProbeTone } {
+  switch (outcome) {
+    case 'accepted':
+      return { key: 'plazaContextProbeAccepted', tone: 'positive' }
+    case 'rejected_overflow':
+      return { key: 'plazaContextProbeOverflow', tone: 'warning' }
+    default:
+      return { key: 'plazaContextProbeError', tone: 'danger' }
+  }
+}
+/** The verdict of a finished probe: the advertised window fit, or the real window is a narrower measured range. Null while probing or without a result. */
+export function contextProbeVerdict(job: ContextProbeJob): { key: TranslationKey; tone: ContextProbeTone; lower: number; upper: number | null; advertised: number } | null {
+  const result = job.result
+  if (!result) return null
+  return result.fitsAdvertised
+    ? { key: 'plazaContextProbeFits', tone: 'positive', lower: result.lowerBound, upper: null, advertised: job.advertisedTokens }
+    : { key: 'plazaContextProbeNarrower', tone: 'warning', lower: result.lowerBound, upper: result.upperBound, advertised: job.advertisedTokens }
+}
+/** Rough input-cost upper bound of a probe ladder in currency micros: the advertised window billed once at the channel's per-million input rate. Null without a usable price. */
+export function contextProbeCostMicros(advertisedTokens: number, inputPriceMicros: number | null): number | null {
+  if (inputPriceMicros == null || inputPriceMicros <= 0 || advertisedTokens <= 0) return null
+  return Math.round((advertisedTokens * inputPriceMicros) / 1_000_000)
 }
 export function routeInput(route: RouteRule, providers: Provider[]) {
   const enabled = (route.candidates || []).filter((candidate) => candidate.enabled)

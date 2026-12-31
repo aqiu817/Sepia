@@ -64,6 +64,14 @@ async fn upstream() -> SocketAddr {
 // Keep the TempDir alive in the caller: dropping it deletes the SQLite files
 // while pooled connections still reference them (disk I/O errors on Linux).
 async fn seeded(db: &str, address: SocketAddr) -> (Store, String, tempfile::TempDir) {
+    seeded_with_protocol(db, address, ProviderProtocol::OpenAI).await
+}
+
+async fn seeded_with_protocol(
+    db: &str,
+    address: SocketAddr,
+    protocol: ProviderProtocol,
+) -> (Store, String, tempfile::TempDir) {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::connect(&directory.path().join(db)).await.unwrap();
     let keys = KeyStore::testing();
@@ -71,7 +79,7 @@ async fn seeded(db: &str, address: SocketAddr) -> (Store, String, tempfile::Temp
         .create_provider(
             NewProvider {
                 name: "relay".into(),
-                protocol: ProviderProtocol::OpenAI,
+                protocol,
                 endpoint: format!("http://{address}/v1"),
                 models: vec!["gpt-test".into()],
                 plugin_id: None,
@@ -367,7 +375,7 @@ async fn stores_json_bodies_when_enabled_and_stops_when_disabled() {
     assert!(store.request_bodies(&record.id).await.unwrap().is_some());
 
     // Clearing history removes bodies through the cascade.
-    store.clear_requests(None).await.unwrap();
+    store.clear_requests(None, false).await.unwrap();
     assert!(store.request_bodies(&record.id).await.unwrap().is_none());
 }
 
@@ -648,5 +656,128 @@ async fn anthropic_cache_creation_tokens_bill_at_the_cache_write_price() {
         assert_eq!(record.cached_tokens, 80);
         assert_eq!(record.cache_write_tokens, 40, "stream={stream}");
         assert_eq!(record.cost_micros, 118, "stream={stream}");
+    }
+}
+/// An upstream that only implements Chat Completions: the Responses endpoint
+/// answers 404, so a responses-first provider must fail over to the chat leg.
+async fn chat_only_upstream() -> SocketAddr {
+    let handler = |request: axum::extract::Request| async move {
+        use axum::response::IntoResponse;
+        if request.uri().path().ends_with("/responses") {
+            return axum::response::Response::builder()
+                .status(404)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    r#"{"error":{"message":"unknown endpoint"}}"#,
+                ))
+                .unwrap();
+        }
+        let body = axum::body::to_bytes(request.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+        let model = value["model"].as_str().unwrap_or("gpt-test");
+        axum::response::Json(json!({
+            "id":"chat_1","model":model,
+            "choices":[{"index":0,"message":{"role":"assistant","content":"chat reply"},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":10,"completion_tokens":2}
+        }))
+        .into_response()
+    };
+    serve(Router::new().fallback(any(handler))).await
+}
+
+#[tokio::test]
+async fn served_protocol_follows_the_successful_failover_leg() {
+    let upstream = chat_only_upstream().await;
+    let (store, key, _directory) = seeded_with_protocol(
+        "served-protocol-failover.db",
+        upstream,
+        ProviderProtocol::OpenAIResponses,
+    )
+    .await;
+    let address = gateway(&store).await;
+    let response = chat(address, &key, false, "hi").await;
+    assert_eq!(response.status(), 200);
+    let _ = response.text().await.unwrap();
+    let record = store.requests().await.unwrap().remove(0);
+    assert_eq!(record.status, "success");
+    // The responses leg was tried first and rejected; the chat leg served.
+    assert_eq!(record.served_protocol.as_deref(), Some("openai"));
+    let attempts = store.attempts(&record.id).await.unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0].status, "retry");
+    assert_eq!(attempts[0].protocol.as_deref(), Some("openai-responses"));
+    assert!(
+        attempts[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("(responses)"),
+        "{:?}",
+        attempts[0].error
+    );
+    assert_eq!(attempts[1].status, "success");
+    assert_eq!(attempts[1].protocol.as_deref(), Some("openai"));
+
+    // The console reads the same fields over HTTP.
+    let client = reqwest::Client::new();
+    let cookie = admin_cookie(&client, address, &store).await;
+    let detail: Value = client
+        .get(format!("http://{address}/api/v1/requests/{}", record.id))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail["served_protocol"], json!("openai"));
+    let chain: Value = client
+        .get(format!(
+            "http://{address}/api/v1/requests/{}/attempts",
+            record.id
+        ))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(chain[0]["protocol"], json!("openai-responses"));
+    assert_eq!(chain[1]["protocol"], json!("openai"));
+}
+
+#[tokio::test]
+async fn served_protocol_records_chat_completions() {
+    let upstream = upstream().await;
+    let (store, key, _directory) = seeded_with_protocol(
+        "served-protocol-chat.db",
+        upstream,
+        ProviderProtocol::OpenAIChatOnly,
+    )
+    .await;
+    let address = gateway(&store).await;
+    // Both the buffered and the streaming path record the serving leg; the
+    // streaming placeholder is concluded in place, keeping its protocol.
+    for stream in [false, true] {
+        let response = chat(address, &key, stream, "hi").await;
+        assert_eq!(response.status(), 200);
+        let _ = response.text().await.unwrap();
+        let record = store.requests().await.unwrap().remove(0);
+        assert_eq!(record.status, "success", "stream={stream}");
+        assert_eq!(
+            record.served_protocol.as_deref(),
+            Some("openai"),
+            "stream={stream}"
+        );
+        let attempts = store.attempts(&record.id).await.unwrap();
+        assert_eq!(attempts.len(), 1, "stream={stream}");
+        assert_eq!(
+            attempts[0].protocol.as_deref(),
+            Some("openai"),
+            "stream={stream}"
+        );
     }
 }

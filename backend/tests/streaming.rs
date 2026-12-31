@@ -812,6 +812,7 @@ async fn failed_request_lists_all_distinct_attempt_errors_once() {
                 provider_id: Some(provider_id),
                 provider_key_id: None,
                 model: "upstream-model",
+                protocol: None,
                 status,
                 error: Some(error),
                 input_tokens: 0,

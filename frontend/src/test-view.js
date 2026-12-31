@@ -24,6 +24,7 @@ export async function mountView(t, path, name, workspace, api) {
     './UI': ui, '../components/UI': ui, './Dropdown': ui, '../components/Dropdown': ui,
     '../components/Provider': ui, '../components/PlazaReference': ui,
     '../components/PlazaPriceEditor': ui, '../components/ModelFingerprintDialog': ui,
+    '../components/ContextProbeDialog': ui,
   }
   function load(file) {
     if (!compiled.has(file)) {

@@ -398,3 +398,462 @@ async fn the_key_panel_grants_no_console_access() {
         );
     }
 }
+
+/// A read of one of the key panel's own endpoints, the key as the credential.
+async fn read_key(base: &str, path: &str, token: &str) -> (reqwest::StatusCode, Value) {
+    let response = reqwest::Client::new()
+        .get(format!("{base}{path}"))
+        .header("authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    (status, response.json().await.unwrap())
+}
+
+#[tokio::test]
+async fn recent_requests_show_only_the_key_s_own_rows_without_upstream_or_client_details() {
+    let (_directory, base, store, database) = harness().await;
+    let pool = seed(&database).await;
+    let mine = store
+        .create_client_key_with_mcp(key("team key", &["route-a"]), None, None)
+        .await
+        .unwrap();
+    let other = store
+        .create_client_key_with_mcp(key("other key", &["*"]), None, None)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO providers (name, protocol, endpoint) VALUES ('secret-upstream', 'openai', 'http://127.0.0.1:9')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let provider_id: i64 =
+        sqlx::query_scalar("SELECT id FROM providers WHERE name = 'secret-upstream'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let now = chrono::Utc::now();
+    let at = |minutes: i64| {
+        (now - chrono::Duration::minutes(minutes))
+            .format("%Y-%m-%dT%H:%M:%S+00:00")
+            .to_string()
+    };
+    for (id, key_id, status, model, minutes, input, output, cost, latency) in [
+        ("r-new", mine.id, "success", "route-a", 0, 100, 40, 250, 120),
+        ("r-failed", mine.id, "failed", "route-a", 1, 50, 0, 0, 30),
+        ("r-pending", mine.id, "pending", "", 2, 0, 0, 0, 0),
+        (
+            "r-other", other.id, "success", "route-a", 0, 999, 999, 999, 999,
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO requests (id, client_key_id, protocol, model, status, input_tokens, output_tokens, cost_micros, latency_ms, created_at, client_ip, user_agent) VALUES (?, ?, 'openai', ?, ?, ?, ?, ?, ?, ?, '198.51.100.7', 'secret-agent/1.0')",
+        )
+        .bind(id)
+        .bind(key_id)
+        .bind(model)
+        .bind(status)
+        .bind(input)
+        .bind(output)
+        .bind(cost)
+        .bind(latency)
+        .bind(at(minutes))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    // The failed request's attempt carries the upstream error; the pending
+    // request's streaming attempt carries the serving model.
+    sqlx::query(
+        "INSERT INTO attempts (request_id, provider_id, model, status, error, created_at) VALUES ('r-failed', ?, 'route-a', 'failed', 'upstream exploded', ?)",
+    )
+    .bind(provider_id)
+    .bind(at(1))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO attempts (request_id, provider_id, model, status, created_at) VALUES ('r-pending', ?, 'served-model', 'streaming', ?)",
+    )
+    .bind(provider_id)
+    .bind(at(2))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let (status, body) = read_key(&base, "/api/v1/auth/key/requests", &mine.plaintext).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    let rows = body["requests"].as_array().unwrap();
+    let ids: Vec<&str> = rows.iter().map(|row| row["id"].as_str().unwrap()).collect();
+    // Newest first, the key's own rows only — the other key's row is absent.
+    assert_eq!(ids, ["r-new", "r-failed", "r-pending"]);
+    for row in rows {
+        let mut fields: Vec<&str> = row
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        fields.sort_unstable();
+        assert_eq!(
+            fields,
+            [
+                "cost_micros",
+                "created_at",
+                "id",
+                "input_tokens",
+                "latency_ms",
+                "model",
+                "output_tokens",
+                "status"
+            ]
+        );
+    }
+    assert_eq!(rows[0]["model"], "route-a");
+    assert_eq!(rows[0]["status"], "success");
+    assert_eq!(rows[0]["latency_ms"], 120);
+    assert_eq!(rows[0]["input_tokens"], 100);
+    assert_eq!(rows[0]["output_tokens"], 40);
+    assert_eq!(rows[0]["cost_micros"], 250);
+    assert_eq!(rows[0]["created_at"], at(0));
+    // A request that never decoded a model shows the serving attempt's.
+    assert_eq!(rows[2]["model"], "served-model");
+    assert_eq!(rows[2]["status"], "pending");
+    let text = body.to_string();
+    for secret in [
+        "secret-upstream",
+        "198.51.100.7",
+        "secret-agent",
+        "upstream exploded",
+        "team key",
+        "other key",
+        "r-other",
+        &mine.plaintext,
+    ] {
+        assert!(!text.contains(secret), "{secret} leaked: {text}");
+    }
+
+    // The other key sees only its own row.
+    let (status, body) = read_key(&base, "/api/v1/auth/key/requests", &other.plaintext).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    assert_eq!(body["requests"].as_array().unwrap().len(), 1);
+    assert_eq!(body["requests"][0]["id"], "r-other");
+}
+
+#[tokio::test]
+async fn the_requests_and_series_reads_pass_the_same_sign_in_gate() {
+    let (_directory, base, store, database) = harness().await;
+    let pool = seed(&database).await;
+    let valid = store
+        .create_client_key_with_mcp(key("valid", &["m"]), None, None)
+        .await
+        .unwrap();
+    let disabled = store
+        .create_client_key_with_mcp(key("disabled", &["m"]), None, None)
+        .await
+        .unwrap();
+    let expired = store
+        .create_client_key_with_mcp(key("expired", &["m"]), None, None)
+        .await
+        .unwrap();
+    let whitelisted = store
+        .create_client_key_with_mcp(key("whitelisted", &["m"]), None, None)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE client_keys SET enabled = 0 WHERE id = ?")
+        .bind(disabled.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE client_keys SET expires_at = '2000-01-01T00:00:00+00:00' WHERE id = ?")
+        .bind(expired.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO client_key_policies (client_key_id, ip_whitelist) VALUES (?, ?)")
+        .bind(whitelisted.id)
+        .bind(r#"["203.0.113.5"]"#)
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Room for every rejection below before the address limit interferes.
+    store
+        .set_setting("key_login_max_failed", &json!(100))
+        .await
+        .unwrap();
+    let paths = [
+        "/api/v1/auth/key/requests",
+        "/api/v1/auth/key/series?period=24%20hours",
+    ];
+    // A valid key reads both endpoints; a key without traffic answers empty.
+    for path in paths {
+        let (status, body) = read_key(&base, path, &valid.plaintext).await;
+        assert_eq!(status, reqwest::StatusCode::OK, "{path} {body}");
+    }
+    // Unknown, disabled, expired and out-of-whitelist keys are not told
+    // apart, exactly as at sign-in.
+    for path in paths {
+        for token in [
+            "sk-unknown".to_string(),
+            disabled.plaintext.clone(),
+            expired.plaintext.clone(),
+            whitelisted.plaintext.clone(),
+        ] {
+            let (status, body) = read_key(&base, path, &token).await;
+            assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED, "{path} {body}");
+            assert_eq!(
+                body,
+                json!({"error":{"message":"invalid API key","code":"invalid_key"}})
+            );
+        }
+        // A request without a key did not try to sign in.
+        let response = reqwest::Client::new()
+            .get(format!("{base}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+    }
+    // The rejections above count against the address on the SAME limiter as
+    // sign-in: at the default limit of five the valid key is blocked on
+    // every key-panel endpoint, the sign-in included.
+    store
+        .set_setting("key_login_max_failed", &json!(5))
+        .await
+        .unwrap();
+    for path in [
+        "/api/v1/auth/key",
+        "/api/v1/auth/key/requests",
+        "/api/v1/auth/key/series?period=24%20hours",
+    ] {
+        let (status, body) = read_key(&base, path, &valid.plaintext).await;
+        assert_eq!(
+            status,
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            "{path} {body}"
+        );
+        assert_eq!(body["error"]["code"], "key_login_blocked");
+    }
+    // A raised limit admits the reads again, and a success leaves the
+    // failures where they are: one more wrong key reaches the limit again.
+    store
+        .set_setting("key_login_max_failed", &json!(9))
+        .await
+        .unwrap();
+    for path in paths {
+        assert_eq!(
+            read_key(&base, path, &valid.plaintext).await.0,
+            reqwest::StatusCode::OK,
+            "{path}"
+        );
+    }
+    assert_eq!(
+        read_key(&base, "/api/v1/auth/key/requests", "sk-wrong")
+            .await
+            .0,
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    for path in paths {
+        assert_eq!(
+            read_key(&base, path, &valid.plaintext).await.0,
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_series_covers_only_the_key_s_own_buckets_and_strips_its_identity() {
+    let (_directory, base, store, database) = harness().await;
+    let pool = seed(&database).await;
+    let mine = store
+        .create_client_key_with_mcp(key("team key", &["route-a"]), None, None)
+        .await
+        .unwrap();
+    let other = store
+        .create_client_key_with_mcp(key("other key", &["*"]), None, None)
+        .await
+        .unwrap();
+    let now = chrono::Utc::now();
+    let at = |hours: i64| {
+        (now - chrono::Duration::hours(hours))
+            .format("%Y-%m-%dT%H:%M:%S+00:00")
+            .to_string()
+    };
+    for (id, key_id, status, hours, input, output, cost) in [
+        ("s-1", mine.id, "success", 1, 100, 40, 250),
+        ("s-2", mine.id, "success", 2, 50, 10, 100),
+        // Cancelled traffic is not part of a key's usage, like every other
+        // key grouping.
+        ("s-3", mine.id, "cancelled", 1, 7, 0, 0),
+        ("s-other", other.id, "success", 1, 999, 999, 999),
+    ] {
+        sqlx::query(
+            "INSERT INTO requests (id, client_key_id, protocol, model, status, input_tokens, output_tokens, cost_micros, created_at) VALUES (?, ?, 'openai', 'route-a', ?, ?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(key_id)
+        .bind(status)
+        .bind(input)
+        .bind(output)
+        .bind(cost)
+        .bind(at(hours))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    for (period, bucket_seconds) in [("24 hours", 3600), ("7 days", 86400), ("30 days", 86400)] {
+        let path = format!(
+            "/api/v1/auth/key/series?period={}",
+            period.replace(' ', "%20")
+        );
+        let (status, body) = read_key(&base, &path, &mine.plaintext).await;
+        assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+        assert_eq!(body["period"], period);
+        assert_eq!(body["window"]["bucket_seconds"], bucket_seconds);
+        assert!(body["window"]["from"].is_string());
+        assert!(body["window"]["to"].is_string());
+        let rows = body["series"].as_array().unwrap();
+        assert!(!rows.is_empty());
+        let (mut requests, mut input, mut output, mut cost) = (0, 0, 0, 0);
+        for row in rows {
+            let mut fields: Vec<&str> = row
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            fields.sort_unstable();
+            assert_eq!(
+                fields,
+                [
+                    "cost_micros",
+                    "input_tokens",
+                    "output_tokens",
+                    "requests",
+                    "time"
+                ]
+            );
+            requests += row["requests"].as_i64().unwrap();
+            input += row["input_tokens"].as_i64().unwrap();
+            output += row["output_tokens"].as_i64().unwrap();
+            cost += row["cost_micros"].as_i64().unwrap();
+        }
+        // Only the key's own two successful requests, never the other
+        // key's traffic nor the cancelled row.
+        assert_eq!((requests, input, output, cost), (2, 150, 50, 350));
+        let text = body.to_string();
+        assert!(!text.contains("team key"), "{text}");
+        assert!(!text.contains("client_key_id"), "{text}");
+        assert!(!text.contains("999"), "{text}");
+    }
+    // The other key's series covers only its own row.
+    let (status, body) = read_key(
+        &base,
+        "/api/v1/auth/key/series?period=24%20hours",
+        &other.plaintext,
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    let rows = body["series"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["requests"], 1);
+    assert_eq!(rows[0]["input_tokens"], 999);
+    // A key without traffic answers an empty series, not an error.
+    let idle = store
+        .create_client_key_with_mcp(key("idle", &["m"]), None, None)
+        .await
+        .unwrap();
+    let (status, body) = read_key(
+        &base,
+        "/api/v1/auth/key/series?period=24%20hours",
+        &idle.plaintext,
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    assert_eq!(body["series"], json!([]));
+}
+
+#[tokio::test]
+async fn an_invalid_period_or_limit_is_rejected_and_the_limit_is_clamped() {
+    let (_directory, base, store, database) = harness().await;
+    let pool = seed(&database).await;
+    let valid = store
+        .create_client_key_with_mcp(key("valid", &["m"]), None, None)
+        .await
+        .unwrap();
+    // A bad period is judged before the key: even an unknown key gets 400,
+    // and the attempt counts against no address.
+    for bad in ["banana", "90 days", "custom", "today"] {
+        let response = reqwest::Client::new()
+            .get(format!(
+                "{base}/api/v1/auth/key/series?period={}",
+                bad.replace(' ', "%20")
+            ))
+            .header("authorization", "Bearer sk-unknown")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST, "{bad}");
+    }
+    // A limit that is no integer is a bad request, likewise before the key.
+    let response = reqwest::Client::new()
+        .get(format!("{base}/api/v1/auth/key/requests?limit=many"))
+        .header("authorization", "Bearer sk-unknown")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    // Without a period the series reads the last 24 hours.
+    let (status, body) = read_key(&base, "/api/v1/auth/key/series", &valid.plaintext).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    assert_eq!(body["period"], "24 hours");
+
+    let now = chrono::Utc::now();
+    for i in 0..51 {
+        let created = (now - chrono::Duration::minutes(i))
+            .format("%Y-%m-%dT%H:%M:%S+00:00")
+            .to_string();
+        sqlx::query(
+            "INSERT INTO requests (id, client_key_id, protocol, model, status, created_at) VALUES (?, ?, 'openai', 'm', 'success', ?)",
+        )
+        .bind(format!("req-{i:02}"))
+        .bind(valid.id)
+        .bind(&created)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    // The default page is the newest 20; an out-of-range integer limit is
+    // clamped to 1–50 instead of refused.
+    for (query, expected, first) in [
+        ("", 20usize, "req-00"),
+        ("?limit=0", 1, "req-00"),
+        ("?limit=-5", 1, "req-00"),
+        ("?limit=1", 1, "req-00"),
+        ("?limit=50", 50, "req-00"),
+        ("?limit=500", 50, "req-00"),
+    ] {
+        let (status, body) = read_key(
+            &base,
+            &format!("/api/v1/auth/key/requests{query}"),
+            &valid.plaintext,
+        )
+        .await;
+        assert_eq!(status, reqwest::StatusCode::OK, "{query} {body}");
+        let rows = body["requests"].as_array().unwrap();
+        assert_eq!(rows.len(), expected, "{query}");
+        assert_eq!(rows[0]["id"], first, "{query}");
+    }
+    let (status, body) = read_key(
+        &base,
+        "/api/v1/auth/key/requests?limit=50",
+        &valid.plaintext,
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    let rows = body["requests"].as_array().unwrap();
+    assert_eq!(rows[49]["id"], "req-49");
+}

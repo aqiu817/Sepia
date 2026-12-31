@@ -93,6 +93,10 @@ struct ProbeSpec<'a> {
     /// challenge): the reply is kept in full and the output budget follows
     /// `full_reply_output_budget` instead of the short route-test budget.
     keep_full_reply: bool,
+    /// Explicit output cap on every leg (context probing sends 1: the input
+    /// is what is measured, output tokens are pure cost). `None` keeps the
+    /// short route-test budget, or the full-reply budget above.
+    max_output_tokens: Option<u32>,
     /// Outbound time budgets of this probe; `None` uses the gateway's
     /// configured first-byte and stream-idle settings.
     budget: Option<crate::relay::Timeouts>,
@@ -199,6 +203,7 @@ pub async fn probe_prompt_for(
         legs: &legs,
         prompt,
         keep_full_reply: true,
+        max_output_tokens: None,
         budget: Some(crate::relay::Timeouts {
             first_byte_seconds: snapshot
                 .first_byte_timeout_seconds
@@ -216,6 +221,94 @@ pub async fn probe_prompt_for(
     .await)
 }
 
+/// Run one filler prompt through the same provider selection, rewrite chain
+/// and outbound protocol path as a fingerprint challenge, but capped at one
+/// output token: context probing measures the INPUT window, so a reasoning
+/// model must not spend a full reply's output budget. An explicit `key_id`
+/// selects that saved key and its owning address; `None` takes the first
+/// enabled key that serves the model, like a fingerprint challenge. Like
+/// every probe it never writes request-log or quota records.
+pub async fn probe_context_for(
+    state: &crate::server::AppState,
+    provider: &Provider,
+    model: &str,
+    prompt: &str,
+    key_id: Option<i64>,
+) -> Result<ProbeOutcome, String> {
+    let (target, secret) = select_context_target(state, provider, model, key_id).await?;
+    let legs = crate::server::candidate_protocols(
+        &target,
+        &crate::server::InboundProtocol::Provider(Protocol::OpenAI),
+    );
+    let snapshot = state.snapshots.get();
+    let spec = ProbeSpec {
+        model,
+        legs: &legs,
+        prompt,
+        keep_full_reply: false,
+        max_output_tokens: Some(1),
+        // An oversized input takes the upstream a while to prefill; reuse the
+        // fingerprint's long total budget, never a shorter one.
+        budget: Some(crate::relay::Timeouts {
+            first_byte_seconds: snapshot
+                .first_byte_timeout_seconds
+                .max(crate::fingerprint::CHALLENGE_TIMEOUT_SECONDS),
+            stream_idle_seconds: snapshot.stream_idle_timeout_seconds,
+        }),
+    };
+    Ok(probe_model_for_prompt(
+        state,
+        &target,
+        &secret,
+        &spec,
+        &crate::rewrite::RewriteConfig::default(),
+    )
+    .await)
+}
+
+/// Context-probe target selection: the shared first-key selection, or the
+/// explicitly requested saved key on its own address. The management handler
+/// validates key ownership synchronously; a key removed mid-job fails here.
+async fn select_context_target(
+    state: &crate::server::AppState,
+    provider: &Provider,
+    model: &str,
+    key_id: Option<i64>,
+) -> Result<(Provider, String), String> {
+    let Some(key_id) = key_id else {
+        return select_probe_target(state, provider, model).await;
+    };
+    let addresses = state.store.provider_endpoints(provider.id).await?;
+    let keys = state.store.provider_keys(provider.id).await?;
+    let key = keys
+        .iter()
+        .find(|key| key.id == key_id)
+        .ok_or_else(|| "provider key not found".to_string())?;
+    if key
+        .models
+        .as_ref()
+        .is_some_and(|models| !models.iter().any(|item| item == model))
+    {
+        return Err(NO_KEY_SERVES_MODEL.to_string());
+    }
+    let address = match key.endpoint_id {
+        Some(id) => addresses.iter().find(|address| address.id == id),
+        None => addresses.first(),
+    }
+    .ok_or_else(|| NO_KEY_SERVES_MODEL.to_string())?;
+    let secret = state
+        .store
+        .upstream_key_by_id(provider.id, key.id, &state.keys)
+        .await?;
+    Ok((
+        Provider {
+            endpoint: address.endpoint.clone(),
+            ..provider.clone()
+        },
+        secret,
+    ))
+}
+
 /// Probe entry that routes plugin-backed providers through the plugin fetch
 /// hook so route tests exercise the same path as inference.
 pub async fn probe_model_for(
@@ -231,6 +324,7 @@ pub async fn probe_model_for(
         legs,
         prompt: "ping",
         keep_full_reply: false,
+        max_output_tokens: None,
         budget: None,
     };
     probe_model_for_prompt(state, provider, secret, &spec, route_rewrite).await
@@ -303,7 +397,9 @@ async fn probe_model_for_prompt(
     let mut request = ChatRequest {
         model: spec.model.to_string(),
         messages: vec![Message::new(Role::User, spec.prompt)],
-        max_tokens: (!spec.keep_full_reply).then_some(512),
+        max_tokens: spec
+            .max_output_tokens
+            .or((!spec.keep_full_reply).then_some(512)),
         ..Default::default()
     };
     crate::rewrite::apply_prompt(&mut request, &rewrite.prompt_replace);
@@ -426,6 +522,7 @@ pub async fn probe_model(
         legs,
         prompt: "ping",
         keep_full_reply: false,
+        max_output_tokens: None,
         budget: None,
     };
     probe_model_with_prompt(client, provider, secret, &spec, timeouts, rewrite).await
@@ -446,7 +543,9 @@ async fn probe_model_with_prompt(
     let mut request = ChatRequest {
         model: spec.model.to_string(),
         messages: vec![Message::new(Role::User, spec.prompt)],
-        max_tokens: (!spec.keep_full_reply).then_some(512),
+        max_tokens: spec
+            .max_output_tokens
+            .or((!spec.keep_full_reply).then_some(512)),
         ..Default::default()
     };
     crate::rewrite::apply_prompt(&mut request, &rewrite.prompt_replace);

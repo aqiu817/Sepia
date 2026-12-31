@@ -552,7 +552,10 @@ async fn retention_keeps_the_rolled_hour_of_an_in_flight_request() {
     };
     assert_eq!(totals().await, Some((2, 1, 1)));
     assert_eq!(store.prune_requests(1).await.unwrap(), 1);
-    assert_eq!(totals().await, Some((1, 1, 1)));
+    // The details prune keeps the statistics (issue #34): the settled row's
+    // count stays in the rollup, and the hour keeps its dirty marker until
+    // the in-flight request finishes.
+    assert_eq!(totals().await, Some((2, 1, 1)));
 }
 
 #[tokio::test]
@@ -583,6 +586,7 @@ async fn retention_validation_and_pruning_cascade() {
                 provider_id: Some(1),
                 provider_key_id: None,
                 model: "m",
+                protocol: None,
                 status: "success",
                 error: None,
                 input_tokens: 1,
@@ -825,6 +829,159 @@ async fn clear_requests_batches_and_keeps_concurrent_inserts_alive() {
 }
 
 #[tokio::test]
+async fn clear_requests_keep_stats_keeps_the_statistics_and_the_open_hour() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("clear-keep.db"))
+        .await
+        .unwrap();
+    let pool = external_pool(directory.path(), "clear-keep.db").await;
+    let key = store
+        .create_client_key(UpsertClientKey {
+            name: "keep".into(),
+            models: vec!["*".into()],
+            token_limit: 0,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap();
+    // 150 terminal rows in one closed hour two days back (two delete
+    // batches) and one row in the open current hour.
+    let old = (chrono::Utc::now() - chrono::Duration::days(2)).to_rfc3339();
+    sqlx::query(
+        "WITH RECURSIVE batch(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM batch WHERE n < 150)
+         INSERT INTO requests (id, client_key_id, protocol, model, status, input_tokens, output_tokens, cost_micros, created_at)
+         SELECT 'old-' || n, ?, 'openai', 'm', 'success', 10, 5, 7, ? FROM batch",
+    )
+    .bind(key.id)
+    .bind(&old)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let open = store
+        .begin_request(key.id, ProviderProtocol::OpenAI, "m")
+        .await
+        .unwrap();
+    store
+        .finish_request(&open, "success", 1, 1, 1)
+        .await
+        .unwrap();
+    while store.maintain_usage_rollup_step().await.unwrap() {}
+    let before = store.analytics_for("all", None, None, None).await.unwrap();
+    assert_eq!(before["requests"], 151);
+
+    let state = AppState::for_testing(store.clone()).await;
+    let address = serve(app(state)).await;
+    let client = reqwest::Client::new();
+    let url = |path: &str| format!("http://{address}{path}");
+    client
+        .post(url("/api/v1/auth/bootstrap"))
+        .json(&json!({"username":"admin","password":"correct horse","token":"test"}))
+        .send()
+        .await
+        .unwrap();
+    let cookie = client
+        .post(url("/api/v1/auth/login"))
+        .json(&json!({"username":"admin","password":"correct horse"}))
+        .send()
+        .await
+        .unwrap()
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let started = client
+        .delete(url("/api/v1/requests?keep_stats=1"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(started.status(), 202);
+    let started: Value = started.json().await.unwrap();
+    assert_eq!(started["keep_stats"], true, "{started}");
+    let job = loop {
+        let job: Value = client
+            .get(url("/api/v1/requests/clear"))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if job["phase"] == "done" {
+            break job;
+        }
+        assert_eq!(job["phase"], "deleting", "{job}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    assert_eq!(job["keep_stats"], true);
+    assert_eq!(job["deleted_rows"].as_u64().unwrap(), 150);
+    // Only the open hour's detail survives the keep-stats clear.
+    let remaining = store.requests().await.unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, open);
+    // The statistics survive: 150 rolled rows plus the open hour read raw.
+    let after = store.analytics_for("all", None, None, None).await.unwrap();
+    assert_eq!(after["requests"], 151, "{after}");
+    assert_eq!(after["successful"], 151);
+    assert_eq!(after["coverage"]["has_usage"], true);
+    assert!(
+        after["coverage"]["details_pruned_through"]
+            .as_str()
+            .is_some()
+    );
+    assert_eq!(
+        after["coverage"]["first_request_at"],
+        before["coverage"]["first_request_at"]
+    );
+    let usage = store
+        .usage_for("all", "key", None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(usage["totals"]["requests"], 151);
+
+    // The default clear then empties the statistics with the last detail.
+    let cleared = client
+        .delete(url("/api/v1/requests"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cleared.status(), 202);
+    let cleared: Value = cleared.json().await.unwrap();
+    assert_eq!(cleared["keep_stats"], false, "{cleared}");
+    loop {
+        let job: Value = client
+            .get(url("/api/v1/requests/clear"))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if job["phase"] == "done" {
+            break;
+        }
+        assert_eq!(job["phase"], "deleting", "{job}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let after = store.analytics_for("all", None, None, None).await.unwrap();
+    assert_eq!(after["requests"], 0, "{after}");
+    assert_eq!(after["coverage"]["has_usage"], false);
+    assert_eq!(after["coverage"]["details_pruned_through"], Value::Null);
+}
+
+#[tokio::test]
 async fn startup_recovery_cancels_orphaned_inflight_rows_and_placeholders() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("orphan.db");
@@ -860,6 +1017,7 @@ async fn startup_recovery_cancels_orphaned_inflight_rows_and_placeholders() {
             provider_id: None,
             provider_key_id: None,
             model: "m",
+            protocol: None,
             status: "streaming",
             error: None,
             input_tokens: 0,
@@ -1121,6 +1279,13 @@ async fn retention_sweep_stops_when_retention_is_turned_off_mid_run() {
     let pool = external_pool(directory.path(), "retention-stop.db").await;
     store
         .set_setting("body_retention_days", &json!(30))
+        .await
+        .unwrap();
+    // The rollup is already on the current dimension set: this test isolates
+    // the retention behavior from the one-time dims-version upgrade, which
+    // would otherwise clear the manually seeded kept_hour row mid-sweep.
+    sqlx::query("INSERT INTO usage_rollup_meta (key, value) VALUES ('dims_version', '2')")
+        .execute(&pool)
         .await
         .unwrap();
     let key = store

@@ -1,15 +1,17 @@
-import { useEffect, useState } from 'react'
-import { Fingerprint, History, Loader2 } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { Fingerprint, History, Loader2, Play } from 'lucide-react'
 import { api } from '../api'
 import { formatRequestDateTime } from '../analytics'
 import {
   fingerprintDecisionInfo,
   formatFingerprintProbability,
+  readFingerprintAutoTest,
+  writeFingerprintAutoTest,
   type FingerprintResponse,
   type FingerprintRun,
 } from '../model-fingerprint'
 import { useLocale, useTranslation } from '../workspace'
-import { InfoTip, Modal, StatusText } from './UI'
+import { InfoTip, Modal, StatusText, Toggle } from './UI'
 
 export type ModelFingerprintTarget = {
   providerId: number
@@ -28,9 +30,48 @@ export function ModelFingerprintDialog({
   const locale = useLocale()
   const [result, setResult] = useState<FingerprintResponse | null>(null)
   const [error, setError] = useState('')
+  const [testing, setTesting] = useState(false)
   const [runs, setRuns] = useState<FingerprintRun[] | null>(null)
   const [historyError, setHistoryError] = useState('')
   const [selectedId, setSelectedId] = useState<number | null>(null)
+  const [autoTest, setAutoTest] = useState(() => readFingerprintAutoTest())
+  // The open target's abort controller and history reload, shared with the
+  // manual run button; a target change aborts and replaces the pair.
+  const activeRef = useRef<{ controller: AbortController; loadHistory: () => void } | null>(null)
+
+  const run = () => {
+    const active = activeRef.current
+    if (!target || !active) return
+    const { controller, loadHistory } = active
+    setTesting(true)
+    setResult(null)
+    setError('')
+    setSelectedId(null)
+    api<FingerprintResponse>(`/api/v1/providers/${target.providerId}/fingerprint`, {
+      method: 'POST',
+      body: JSON.stringify({ model: target.model }),
+      signal: controller.signal,
+    })
+      .then((value) => {
+        if (!controller.signal.aborted) setResult(value)
+      })
+      .catch((cause) => {
+        if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : String(cause))
+      })
+      // The gateway stores every attempted test, so the new one is listed too.
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setTesting(false)
+          loadHistory()
+        }
+      })
+  }
+
+  const toggleAutoTest = () => {
+    const next = !autoTest
+    setAutoTest(next)
+    writeFingerprintAutoTest(next)
+  }
 
   useEffect(() => {
     if (!target) return
@@ -54,31 +95,24 @@ export function ModelFingerprintDialog({
           }
         })
     }
+    activeRef.current = { controller, loadHistory }
     setResult(null)
     setError('')
+    setTesting(false)
     setRuns(null)
     setHistoryError('')
     setSelectedId(null)
+    // Opening only reads the stored history; a test starts on the explicit
+    // button, or at once when the browser-local auto-test preference is on.
     loadHistory()
-    api<FingerprintResponse>(`/api/v1/providers/${target.providerId}/fingerprint`, {
-      method: 'POST',
-      body: JSON.stringify({ model: target.model }),
-      signal: controller.signal,
-    })
-      .then((value) => {
-        if (!controller.signal.aborted) setResult(value)
-      })
-      .catch((cause) => {
-        if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : String(cause))
-      })
-      // The gateway stores every attempted test, so the new one is listed too.
-      .finally(() => {
-        if (!controller.signal.aborted) loadHistory()
-      })
-    return () => controller.abort()
+    if (autoTest) run()
+    return () => {
+      controller.abort()
+      activeRef.current = null
+    }
   }, [target])
 
-  const selected = runs?.find((run) => run.id === selectedId) ?? null
+  const selected = runs?.find((item) => item.id === selectedId) ?? null
 
   return (
     <Modal
@@ -99,7 +133,25 @@ export function ModelFingerprintDialog({
               <code className="mono" title={target.model}>{target.model}</code>
             </div>
           </div>
-          {selected ? (
+          {/* Action row reuses the history-banner row style: run button left,
+              auto-test preference right. */}
+          <div className="plaza-fingerprint-past">
+            <button type="button" className="button primary" onClick={run} disabled={testing}>
+              {testing ? <Loader2 className="spin" size={15} aria-hidden="true" /> : <Play size={15} aria-hidden="true" />}
+              {t('plazaFingerprintRun')}
+            </button>
+            <label className="plaza-switch">
+              <Toggle checked={autoTest} onChange={toggleAutoTest} label={t('plazaFingerprintAuto')} />
+              {t('plazaFingerprintAuto')}
+              <InfoTip text={t('plazaFingerprintAutoHint')} />
+            </label>
+          </div>
+          {testing ? (
+            <div className="plaza-fingerprint-state" role="status">
+              <Loader2 className="spin" size={16} />
+              {t('plazaFingerprintLoading')}
+            </div>
+          ) : selected ? (
             <>
               <div className="plaza-fingerprint-past">
                 <span>
@@ -113,14 +165,21 @@ export function ModelFingerprintDialog({
             </>
           ) : error ? (
             <div className="plaza-fingerprint-error" role="alert">{error}</div>
-          ) : !result ? (
+          ) : result ? (
+            <FingerprintOutcome value={result} />
+          ) : runs && runs.length > 0 ? (
+            <FingerprintOutcome value={runs[0].response} />
+          ) : runs ? (
+            <div className="plaza-fingerprint-state" role="status">
+              <Fingerprint size={16} aria-hidden="true" />
+              {t('plazaFingerprintEmpty')}
+            </div>
+          ) : !historyError ? (
             <div className="plaza-fingerprint-state" role="status">
               <Loader2 className="spin" size={16} />
-              {t('plazaFingerprintLoading')}
+              {t('plazaFingerprintHistoryLoading')}
             </div>
-          ) : (
-            <FingerprintOutcome value={result} />
-          )}
+          ) : null}
           <section className="plaza-fingerprint-history" aria-label={t('plazaFingerprintHistory')}>
             <strong>
               <History size={15} aria-hidden="true" />

@@ -3735,3 +3735,233 @@ async fn provider_discovery_validates_the_selected_address_and_prefers_the_array
     assert_eq!(requests.load(Ordering::SeqCst), 3);
     assert!(store.provider_endpoints(id).await.unwrap()[0].endpoint == invalid.as_str());
 }
+
+#[tokio::test]
+async fn stats_retention_days_validation_and_storage() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("stats-retention.db"))
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(
+        axum::serve(
+            listener,
+            app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .into_future(),
+    );
+    let client = reqwest::Client::new();
+    let url = |path: &str| format!("http://{address}{path}");
+    client
+        .post(url("/api/v1/auth/bootstrap"))
+        .json(&json!({"username":"admin","password":"correct horse","token":"test"}))
+        .send()
+        .await
+        .unwrap();
+    let login = client
+        .post(url("/api/v1/auth/login"))
+        .json(&json!({"username":"admin","password":"correct horse"}))
+        .send()
+        .await
+        .unwrap();
+    let cookie = login
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    for invalid in [json!(-1), json!(3651), json!("7"), json!(1.5)] {
+        let rejected = client
+            .post(url("/api/v1/settings"))
+            .header("cookie", &cookie)
+            .json(&json!({"stats_retention_days": invalid}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), 400, "accepted {invalid}");
+    }
+    for valid in [0, 7, 3650] {
+        let saved = client
+            .post(url("/api/v1/settings"))
+            .header("cookie", &cookie)
+            .json(&json!({"stats_retention_days": valid}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(saved.status(), 200);
+        let stored = store.settings().await.unwrap();
+        assert_eq!(stored["stats_retention_days"], valid);
+    }
+    // The two retentions are independent settings.
+    let saved = client
+        .post(url("/api/v1/settings"))
+        .header("cookie", &cookie)
+        .json(&json!({"body_retention_days": 30, "stats_retention_days": 90}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), 200);
+    let stored = store.settings().await.unwrap();
+    assert_eq!(stored["body_retention_days"], 30);
+    assert_eq!(stored["stats_retention_days"], 90);
+}
+
+#[tokio::test]
+async fn clear_requests_keep_stats_is_admin_only_and_keeps_the_statistics() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("clear-admin.db"))
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(
+        axum::serve(
+            listener,
+            app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .into_future(),
+    );
+    let client = reqwest::Client::new();
+    let url = |path: &str| format!("http://{address}{path}");
+    client
+        .post(url("/api/v1/auth/bootstrap"))
+        .json(&json!({"username":"admin","password":"correct horse","token":"test"}))
+        .send()
+        .await
+        .unwrap();
+    let login = client
+        .post(url("/api/v1/auth/login"))
+        .json(&json!({"username":"admin","password":"correct horse"}))
+        .send()
+        .await
+        .unwrap();
+    let cookie = login
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    client
+        .post(url("/api/v1/users"))
+        .header("cookie", &cookie)
+        .json(&json!({"username":"editor","password":"password123","role":"editor"}))
+        .send()
+        .await
+        .unwrap();
+    let editor_login = client
+        .post(url("/api/v1/auth/login"))
+        .json(&json!({"username":"editor","password":"password123"}))
+        .send()
+        .await
+        .unwrap();
+    let editor_cookie = editor_login
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let key = store
+        .create_client_key(UpsertClientKey {
+            name: "clear-admin".into(),
+            models: vec!["*".into()],
+            token_limit: 0,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap();
+    let old = store
+        .begin_request(key.id, sepia_gateway::ProviderProtocol::OpenAI, "m")
+        .await
+        .unwrap();
+    store
+        .finish_request(&old, "success", 10, 5, 1)
+        .await
+        .unwrap();
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!(
+            "sqlite://{}",
+            directory.path().join("clear-admin.db").display()
+        ))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE requests SET created_at = ? WHERE id = ?")
+        .bind((chrono::Utc::now() - chrono::Duration::days(2)).to_rfc3339())
+        .bind(&old)
+        .execute(&pool)
+        .await
+        .unwrap();
+    while store.maintain_usage_rollup_step().await.unwrap() {}
+
+    // A non-administrator cannot start either clear mode.
+    let denied = client
+        .delete(url("/api/v1/requests?keep_stats=1"))
+        .header("cookie", &editor_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), 403);
+    let denied = client
+        .delete(url("/api/v1/requests"))
+        .header("cookie", &editor_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), 403);
+
+    let started = client
+        .delete(url("/api/v1/requests?keep_stats=1"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(started.status(), 202);
+    let started: Value = started.json().await.unwrap();
+    assert_eq!(started["keep_stats"], true, "{started}");
+    let job = loop {
+        let job: Value = client
+            .get(url("/api/v1/requests/clear"))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if job["phase"] == "done" {
+            break job;
+        }
+        assert_eq!(job["phase"], "deleting", "{job}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    assert_eq!(job["keep_stats"], true);
+    assert_eq!(job["deleted_rows"].as_u64().unwrap(), 1);
+    assert!(store.requests().await.unwrap().is_empty());
+    let analytics = store.analytics_for("all", None, None, None).await.unwrap();
+    assert_eq!(analytics["requests"], 1, "{analytics}");
+    assert_eq!(analytics["coverage"]["has_usage"], true);
+    assert!(
+        analytics["coverage"]["details_pruned_through"]
+            .as_str()
+            .is_some()
+    );
+}

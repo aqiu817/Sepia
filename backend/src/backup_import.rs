@@ -296,8 +296,109 @@ async fn run(
 }
 
 #[cfg(test)]
+#[path = "../tests/support/private_tempdir.rs"]
+mod private_tempdir;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chunk_and_abort_share_the_upload_writer_with_finish() {
+        let directory = private_tempdir::private_tempdir();
+        let state = crate::job_test::state(directory.path()).await;
+        let id = "0123456789abcdef0123456789abcdef";
+        let part = directory.path().join(format!("backups/.upload-{id}.part"));
+        std::fs::create_dir(part.parent().unwrap()).unwrap();
+        std::fs::write(&part, b"first").unwrap();
+        let app = crate::admin::router(state.clone()).with_state(state.clone());
+        let request = |method, action: &str, body: &'static str| {
+            app.clone().oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(format!("/backups/import/{action}?upload_id={id}&offset=5"))
+                    .header("x-sepia-bootstrap-token", &state.bootstrap_token)
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+        };
+        let abort = || request("DELETE", "abort", "");
+        let chunk = |body| request("POST", "chunk", body);
+        let jobs = &state.backup_import_jobs;
+        let writer = jobs.try_writer(id).unwrap();
+        assert_eq!(chunk("late").await.unwrap().status(), 409);
+        assert_eq!(abort().await.unwrap().status(), 409);
+        assert_eq!(std::fs::read(&part).unwrap(), b"first");
+        drop(writer);
+
+        let (a, b) = tokio::try_join!(tokio::spawn(chunk("A")), tokio::spawn(chunk("B"))).unwrap();
+        let (a, b) = (a.unwrap(), b.unwrap());
+        let (winner, loser, expected) = if a.status() == 200 {
+            (a, b, b"firstA")
+        } else {
+            (b, a, b"firstB")
+        };
+        assert_eq!(winner.status(), 200);
+        assert_eq!(loser.status(), 409);
+        assert_eq!(std::fs::read(&part).unwrap(), expected);
+        let body = axum::body::to_bytes(winner.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["bytes"],
+            6
+        );
+
+        // Finish has shut admission, but has not yet resumed to rename the file.
+        let writer = jobs.try_writer(id).unwrap();
+        let claim = jobs.claim(id, &part);
+        tokio::pin!(claim);
+        assert!(futures_util::poll!(&mut claim).is_pending());
+        drop(writer);
+        assert_eq!(abort().await.unwrap().status(), 409);
+        let (_, claimed) = crate::job_test::bounded(claim).await.unwrap();
+        assert_eq!(abort().await.unwrap().status(), 409);
+        assert_eq!(chunk("late").await.unwrap().status(), 409);
+        assert_eq!(std::fs::read(claimed).unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn begin_only_reaps_idle_uploads_without_a_writer() {
+        let directory = private_tempdir::private_tempdir();
+        let state = crate::job_test::state(directory.path()).await;
+        let backups = directory.path().join("backups");
+        crate::private_file::ensure_directory(&backups).unwrap();
+        let stale = |id: &str| {
+            let path = backups.join(format!(".upload-{id}.part"));
+            std::fs::File::create(&path)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(90_000))
+                .unwrap();
+            path
+        };
+        let id = "a".repeat(32);
+        let active = stale(&id);
+        let abandoned = stale(&"b".repeat(32));
+        let _writer = state.backup_import_jobs.try_writer(&id).unwrap();
+        let response = crate::admin::router(state.clone())
+            .with_state(state.clone())
+            .oneshot(
+                Request::post("/backups/import/begin")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"total_bytes": 1, "token": state.bootstrap_token})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(!abandoned.exists());
+        assert!(active.exists());
+    }
 
     #[tokio::test]
     async fn finish_drains_the_open_writer_and_refuses_late_chunks() {

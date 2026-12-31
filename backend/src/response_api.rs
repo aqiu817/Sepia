@@ -176,8 +176,8 @@ pub async fn create_response(
     let background_body = body.clone();
     let background_peer = peer;
     let task_client = client.clone();
-    if (store || background)
-        && state
+    let created_at = if store || background {
+        match state
             .store
             .create_response(
                 client.id,
@@ -190,13 +190,18 @@ pub async fn create_response(
                 &input,
             )
             .await
-            .is_err()
-    {
-        return error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "response state unavailable",
-        );
-    }
+        {
+            Ok(created_at) => created_at,
+            Err(_) => {
+                return error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "response state unavailable",
+                );
+            }
+        }
+    } else {
+        chrono::Utc::now().timestamp()
+    };
     // A disconnect can drop the request while the relay is still waiting for
     // its first usable output, before the streaming body owns a guard.
     let response_guard = crate::relay::ResponseGuard::new(
@@ -251,6 +256,7 @@ pub async fn create_response(
                     Some(crate::server::ResponseLifecycle {
                         client_key: task_client.id,
                         id: id_for_task,
+                        created_at,
                         input_items: input,
                         drain,
                     }),
@@ -260,7 +266,7 @@ pub async fn create_response(
             });
             tasks.insert(id.clone(), task);
         }
-        let value = json!({"id":format!("resp_{id}"),"object":"response","created_at":0,"status":"queued","output":[],"model":model,"background":true,"store":store,"previous_response_id":previous,"conversation":conversation.map(|id| json!({"id":id})),"error":null,"incomplete_details":null,"usage":null,"tools":root.get("tools").cloned().unwrap_or(json!([])),"tool_choice":root.get("tool_choice").cloned().unwrap_or(json!("auto")),"parallel_tool_calls":root.get("parallel_tool_calls").cloned().unwrap_or(json!(true))});
+        let value = json!({"id":format!("resp_{id}"),"object":"response","created_at":created_at,"completed_at":null,"status":"queued","output":[],"model":model,"background":true,"store":store,"previous_response_id":previous,"conversation":conversation.map(|id| json!({"id":id})),"error":null,"incomplete_details":null,"usage":null,"tools":root.get("tools").cloned().unwrap_or(json!([])),"tool_choice":root.get("tool_choice").cloned().unwrap_or(json!("auto")),"parallel_tool_calls":root.get("parallel_tool_calls").cloned().unwrap_or(json!(true))});
         return Json(value).into_response();
     }
     let response = crate::server::relay(
@@ -272,6 +278,7 @@ pub async fn create_response(
         Some(crate::server::ResponseLifecycle {
             client_key: client.id,
             id,
+            created_at,
             input_items: input,
             drain: None,
         }),
@@ -721,7 +728,7 @@ async fn authorize(
     }
 }
 fn placeholder(stored: &StoredResponse) -> Value {
-    json!({"id":format!("resp_{}",stored.id),"object":"response","created_at":0,"status":stored.status,"output":stored.output_items,"model":stored.model,"background":stored.background,"store":true,"previous_response_id":stored.previous_response_id,"conversation":stored.conversation_id.as_ref().map(|id| json!({"id":id})),"error":if stored.status == "failed" { json!({"code":"server_error","message":"Response execution failed"}) } else { Value::Null },"incomplete_details":null,"usage":null})
+    json!({"id":format!("resp_{}",stored.id),"object":"response","created_at":stored.created_at,"completed_at":stored.completed_at,"status":stored.status,"output":stored.output_items,"model":stored.model,"background":stored.background,"store":true,"previous_response_id":stored.previous_response_id,"conversation":stored.conversation_id.as_ref().map(|id| json!({"id":id})),"error":if stored.status == "failed" { json!({"code":"server_error","message":"Response execution failed"}) } else { Value::Null },"incomplete_details":null,"usage":null})
 }
 pub fn router(state: AppState) -> axum::Router<AppState> {
     axum::Router::new()
